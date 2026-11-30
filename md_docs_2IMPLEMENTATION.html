@@ -28,7 +28,7 @@
  <tbody>
  <tr id="projectrow">
   <td id="projectalign">
-   <div id="projectname">autonomy_datasets<span id="projectnumber">&#160;v1.7.0</span>
+   <div id="projectname">autonomy_datasets<span id="projectnumber">&#160;v1.8.0</span>
    </div>
   </td>
  </tr>
@@ -228,9 +228,9 @@ nuScenes Dataset</h2>
 <tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"><b>Meta Information:</b> Object Annotations   </td><td class="markdownTableBodyNone"><code>/object_list/lidar_01/meta_info</code><code>/object_list/camera_01/meta_info</code><code>/object_list/detected/meta_info</code>   </td><td class="markdownTableBodyNone"><code>autonomy_datasets_msgs/msg/ObjectListMetaInfo</code>   </td><td class="markdownTableBodyNone">Annotations without a representation in <code>perception_msgs/msg/Object</code>: <code>original_class</code>, <code>num_lidar_pts</code>, <code>num_radar_pts</code>, <code>num_points</code>, <code>attribute</code> and <code>detection_score</code>. Associated with the object list via the header stamp and the object id.    </td></tr>
 <tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><b>Map</b>   </td><td class="markdownTableBodyNone"><code>map_contents</code> (parameter)   </td><td class="markdownTableBodyNone"><code>string</code>   </td><td class="markdownTableBodyNone">Lanelet2 map (OSM XML) of the current scene's location, converted from the nuScenes <a href="https://github.com/nutonomy/nuscenes-devkit/blob/master/docs/schema_nuscenes.md">map expansion</a>. Updated on every scene change, analogous to <a href="https://github.com/openads-project/lanelet2_map_server"><code>lanelet2_map_server</code></a>.   </td></tr>
+<td class="markdownTableBodyNone"><b>Map</b>   </td><td class="markdownTableBodyNone"><code>map_contents</code> (parameter)   </td><td class="markdownTableBodyNone"><code>string</code>   </td><td class="markdownTableBodyNone">Lanelet2 map (OSM XML) of the surroundings of the current scene, converted from the nuScenes <a href="https://github.com/nutonomy/nuscenes-devkit/blob/master/docs/schema_nuscenes.md">map expansion</a>. Updated on every scene change, analogous to <a href="https://github.com/openads-project/lanelet2_map_server"><code>lanelet2_map_server</code></a>.   </td></tr>
 </table>
-<p>The Lanelet2 conversion is controlled via the <code>publish_lanelet2_map</code> (enable/disable) and <code>nuscenes_lanelet2_lane_width</code> (assumed lane width in meters) parameters. Lanes and lane connectors are converted to <code>road</code> lanelets (boundaries synthesized by offsetting the centerline by half the lane width), and pedestrian crossings to <code>crosswalk</code> lanelets. Conversion requires the nuScenes map-expansion data under <code>maps/expansion/</code>.</p>
+<p>The Lanelet2 conversion is controlled via the <code>publish_lanelet2_map</code> (enable/disable) and <code>nuscenes_lanelet2_lane_width</code> (assumed lane width in meters) parameters. Lanes and lane connectors are converted to <code>road</code> lanelets (boundaries synthesized by offsetting the centerline by half the lane width), and pedestrian crossings to <code>crosswalk</code> lanelets. Conversion requires the nuScenes map-expansion data under <code>maps/expansion/</code>. As the map of a location covers a whole city district, the map of a scene only holds the lanelets overlapping the area within 200 m of its ego trajectory.</p>
 <p>The converted map is stored next to the rosbag data of the scene it belongs to: the map as <code>map.osm</code> and its origin as <code>map.yaml</code> inside the scene's rosbag directory. Replaying a rosbag restores the map from there instead of converting it again, unless <code>publish_lanelet2_map</code> is disabled.</p>
 <h3><a class="anchor" id="autotoc_md15"></a>
 Usage</h3>
@@ -336,21 +336,46 @@ NVIDIA PhysicalAI AV Dataset</h2>
 <p><a href="https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles"><img src="https://img.shields.io/badge/license-NVIDIA-orange?style=for-the-badge" alt="NVIDIA License" class="inline"/></a> <a href="https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles"><img src="https://img.shields.io/badge/origin-Hugging_Face-green?style=for-the-badge" alt="Hugging Face" class="inline"/></a></p>
 <p><img src="./assets/rviz_nvidia_physicalai_av_dataset.png" alt="Rviz Screenshot NVIDIA PhysicalAI AV Dataset" class="inline"/></p>
 <p>The number of samples depends on the configurable selected sensor modalities:</p>
-<p>| Sensor Modalities | Sensor Setup | Samples | | ---&mdash; | ---&mdash; | -&mdash; | | <b>Camera</b> | 7 cameras at 30 Hz | 306.152 (20 seconds each) | 183.691.200 | | <b>Camera + Lidar</b> | 7 cameras + 360 deg lidar at 10 Hz | 298.326 (20 seconds each) | 59.665.200 | | <b>Camera + Radar</b> | 7 camera + up to 10 radars at 10 Hz | 160.761 (20 seconds each) | 32.152.200 | | <b>Camera + Lidar + Radar</b> | 7 camera + 360 deg lidar at 10 Hz + up to 10 radars at 10 Hz | TODO (20 seconds each) | TODO |</p>
+<p>| Sensor Modalities | Sensor Setup | Samples | | ---&mdash; | ---&mdash; | -&mdash; | | <b>Camera</b> | 7 cameras at 30 Hz | 306.152 (20 seconds each) | 183.691.200 | | <b>Camera + Lidar</b> | 7 cameras + 360 deg lidar at 10 Hz | 298.326 (20 seconds each) | 59.665.200 | | <b>Camera + Radar</b> | 7 camera + up to 10 radars at 10 Hz | 160.761 (20 seconds each) | 32.152.200 | | <b>Camera + Lidar + Radar</b> | 7 camera + 360 deg lidar at 10 Hz + up to 10 radars at 10 Hz | 156.856 (20 seconds each) | 31.371.200 |</p>
 <p>The provided <b>default splits</b> contain only samples including all sensor modalities (<b>Camera + Lidar + Radar</b>).</p>
 <table class="markdownTable">
 <tr class="markdownTableHead">
 <th class="markdownTableHeadNone">Split   </th><th class="markdownTableHeadNone">Country   </th><th class="markdownTableHeadNone">Scenes   </th><th class="markdownTableHeadNone">Samples    </th></tr>
 <tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>all</code>   </td><td class="markdownTableBodyNone">All   </td><td class="markdownTableBodyNone">85.082   </td><td class="markdownTableBodyNone">approx. 17.016.400    </td></tr>
+<td class="markdownTableBodyNone"><code>all</code>   </td><td class="markdownTableBodyNone">All   </td><td class="markdownTableBodyNone">156.856   </td><td class="markdownTableBodyNone">approx. 31.371.200    </td></tr>
 <tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>all</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">7.247   </td><td class="markdownTableBodyNone">approx. 1.449.400    </td></tr>
+<td class="markdownTableBodyNone"><code>all</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">24.883   </td><td class="markdownTableBodyNone">approx. 4.976.600    </td></tr>
 <tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>train</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">3.694   </td><td class="markdownTableBodyNone">approx. 738.800    </td></tr>
+<td class="markdownTableBodyNone"><code>train</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">12.373   </td><td class="markdownTableBodyNone">approx. 2.474.600    </td></tr>
 <tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><code>valid</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">2.044   </td><td class="markdownTableBodyNone">approx. 408.800    </td></tr>
+<td class="markdownTableBodyNone"><code>valid</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">7.264   </td><td class="markdownTableBodyNone">approx. 1.452.800    </td></tr>
 <tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><code>test</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">1.509   </td><td class="markdownTableBodyNone">approx. 301.800   </td></tr>
+<td class="markdownTableBodyNone"><code>test</code>   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">5.246   </td><td class="markdownTableBodyNone">approx. 1.049.200   </td></tr>
+</table>
+<p>The clips are recorded with three sensor rigs, which hold 9, 8 or 10 radars of different models. A clip is selected if it holds any of the published radars. Each radar is published on a fixed topic by its mounting position, in a frame named after that position, so a topic carries data only for the clips whose rig holds a radar at its position:</p>
+<table class="markdownTable">
+<tr class="markdownTableHead">
+<th class="markdownTableHeadNone">Topic   </th><th class="markdownTableHeadNone">Frame   </th><th class="markdownTableHeadNone">9-radar rig   </th><th class="markdownTableHeadNone">8-radar and 10-radar rig    </th></tr>
+<tr class="markdownTableRowOdd">
+<td class="markdownTableBodyNone"><code>radar_01</code>   </td><td class="markdownTableBodyNone"><code>radar_front_center</code>   </td><td class="markdownTableBodyNone"><code>radar_front_center_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_front_center_mrr_2</code>    </td></tr>
+<tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><code>radar_02</code>   </td><td class="markdownTableBodyNone"><code>radar_front_center_imaging</code>   </td><td class="markdownTableBodyNone">-   </td><td class="markdownTableBodyNone"><code>radar_front_center_imaging_lrr_1</code>    </td></tr>
+<tr class="markdownTableRowOdd">
+<td class="markdownTableBodyNone"><code>radar_03</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_front_left</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_front_left_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_front_left_srr_3</code>    </td></tr>
+<tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><code>radar_04</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_front_right</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_front_right_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_front_right_srr_3</code>    </td></tr>
+<tr class="markdownTableRowOdd">
+<td class="markdownTableBodyNone"><code>radar_05</code>   </td><td class="markdownTableBodyNone"><code>radar_side_left</code>   </td><td class="markdownTableBodyNone"><code>radar_side_left_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_side_left_srr_3</code> (10-radar rig only)    </td></tr>
+<tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><code>radar_06</code>   </td><td class="markdownTableBodyNone"><code>radar_side_right</code>   </td><td class="markdownTableBodyNone"><code>radar_side_right_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_side_right_srr_3</code> (10-radar rig only)    </td></tr>
+<tr class="markdownTableRowOdd">
+<td class="markdownTableBodyNone"><code>radar_07</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_rear_left</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_rear_left_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_rear_left_srr_3</code>    </td></tr>
+<tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><code>radar_08</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_rear_right</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_rear_right_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_corner_rear_right_srr_3</code>    </td></tr>
+<tr class="markdownTableRowOdd">
+<td class="markdownTableBodyNone"><code>radar_09</code>   </td><td class="markdownTableBodyNone"><code>radar_rear_left</code>   </td><td class="markdownTableBodyNone"><code>radar_rear_left_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_rear_left_mrr_2</code>    </td></tr>
+<tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><code>radar_10</code>   </td><td class="markdownTableBodyNone"><code>radar_rear_right</code>   </td><td class="markdownTableBodyNone"><code>radar_rear_right_srr_0</code>   </td><td class="markdownTableBodyNone"><code>radar_rear_right_mrr_2</code>   </td></tr>
 </table>
 <table class="markdownTable">
 <tr class="markdownTableHead">
@@ -358,26 +383,28 @@ NVIDIA PhysicalAI AV Dataset</h2>
 <tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Top Lidar   </td><td class="markdownTableBodyNone"><code>/lidar_01/point_cloud</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/PointCloud2</code>   </td><td class="markdownTableBodyNone">Raw sensor data from top lidar as point cloud with fields (<code>x</code>, <code>y</code>, <code>z</code>, <code>intensity</code>) in sensor frame.    </td></tr>
 <tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><b>Sensor:</b> Up to 10 Radars   </td><td class="markdownTableBodyNone"><code>/radar_01/point_cloud</code>...<code>/radar_10/point_cloud</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/PointCloud2</code>   </td><td class="markdownTableBodyNone">Radar detections as point cloud with fields (<code>x</code>, <code>y</code>, <code>z</code>, <code>radial_velocity</code>, <code>rcs</code>) in sensor frame, see the radar mapping above. The detections of the scan closest to the sample timestamp are converted from spherical to Cartesian coordinates.    </td></tr>
+<tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Front Tele Camera (30° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_01/image_raw</code><code>/camera_01/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from front tele camera.    </td></tr>
-<tr class="markdownTableRowOdd">
+<tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Front Wide Camera (120° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_02/image_raw</code><code>/camera_02/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from front wide camera.    </td></tr>
-<tr class="markdownTableRowEven">
+<tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Left Cross Camera (120° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_03/image_raw</code><code>/camera_03/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from left cross camera.    </td></tr>
-<tr class="markdownTableRowOdd">
+<tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Right Cross Camera (120° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_04/image_raw</code><code>/camera_04/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from right cross camera.    </td></tr>
-<tr class="markdownTableRowEven">
+<tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Rear-Left Camera (70° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_05/image_raw</code><code>/camera_05/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from rear-left camera.    </td></tr>
-<tr class="markdownTableRowOdd">
+<tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Rear-Right Camera (70° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_06/image_raw</code><code>/camera_06/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from rear-right camera.    </td></tr>
-<tr class="markdownTableRowEven">
+<tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><b>Sensor:</b> Rear Tele Camera (30° FOV)   </td><td class="markdownTableBodyNone"><code>/camera_07/image_raw</code><code>/camera_07/camera_info</code>   </td><td class="markdownTableBodyNone"><code>sensor_msgs/msg/Image</code><code>sensor_msgs/msg/CameraInfo</code>   </td><td class="markdownTableBodyNone">Raw RGB images (height=1080px, width=1920px) from rear tele camera.    </td></tr>
-<tr class="markdownTableRowOdd">
+<tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"><b>EgoData</b>   </td><td class="markdownTableBodyNone"><code>/ego_data</code>   </td><td class="markdownTableBodyNone"><code>perception_msgs/msg/EgoData</code>   </td><td class="markdownTableBodyNone">Ego-vehicle's dimensions and dynamics state in <code>map</code> frame.    </td></tr>
-<tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><b>Annotation:</b> 3D Lidar Objects   </td><td class="markdownTableBodyNone"><code>/object_list/lidar_01</code>   </td><td class="markdownTableBodyNone"><code>perception_msgs/msg/ObjectList</code>   </td><td class="markdownTableBodyNone">Annotated 3D objects (<code>HEXAMOTION</code> model) in vehicle frame.    </td></tr>
 <tr class="markdownTableRowOdd">
-<td class="markdownTableBodyNone"><b>Meta Information:</b> Object Annotations   </td><td class="markdownTableBodyNone"><code>/object_list/lidar_01/meta_info</code>   </td><td class="markdownTableBodyNone"><code>autonomy_datasets_msgs/msg/ObjectListMetaInfo</code>   </td><td class="markdownTableBodyNone">Annotations without a representation in <code>perception_msgs/msg/Object</code>: <code>original_class</code>. Associated with the object list via the header stamp and the object id.    </td></tr>
+<td class="markdownTableBodyNone"><b>Annotation:</b> 3D Lidar Objects   </td><td class="markdownTableBodyNone"><code>/object_list/lidar_01</code>   </td><td class="markdownTableBodyNone"><code>perception_msgs/msg/ObjectList</code>   </td><td class="markdownTableBodyNone">Annotated 3D objects (<code>HEXAMOTION</code> model) in vehicle frame.    </td></tr>
 <tr class="markdownTableRowEven">
+<td class="markdownTableBodyNone"><b>Meta Information:</b> Object Annotations   </td><td class="markdownTableBodyNone"><code>/object_list/lidar_01/meta_info</code>   </td><td class="markdownTableBodyNone"><code>autonomy_datasets_msgs/msg/ObjectListMetaInfo</code>   </td><td class="markdownTableBodyNone">Annotations without a representation in <code>perception_msgs/msg/Object</code>: <code>original_class</code>. Associated with the object list via the header stamp and the object id.    </td></tr>
+<tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><b>Transformations</b>   </td><td class="markdownTableBodyNone"><code>/tf</code>, <code>/tf_static</code>   </td><td class="markdownTableBodyNone"><code>tf2_msgs/msg/TFMessage</code>   </td><td class="markdownTableBodyNone">Static transformations to all sensor frames and dynamic transformation from <code>map</code> to vehicle frame.   </td></tr>
 </table>
 <h3><a class="anchor" id="autotoc_md19"></a>
@@ -658,7 +685,6 @@ FZI-AURA Dataset</h2>
 <tr class="markdownTableRowEven">
 <td class="markdownTableBodyNone"></td><td class="markdownTableBodyNone"></td><td class="markdownTableBodyNone"><code>lidar_12</code>   </td><td class="markdownTableBodyNone"><code>aeva_rear_center</code>   </td><td class="markdownTableBodyNone"></td><td class="markdownTableBodyNone"></td></tr>
 </table>
-<p>The point clouds of each lidar are enabled individually via <code>publish_lidar_01_pointclouds</code> to <code>publish_lidar_12_pointclouds</code>; a disabled lidar keeps its transform in <code>/tf_static</code> and leaves the topics of the other lidars unchanged.</p>
 <p>FZI-AURA calibrates its sensors against <code>base_link</code>, which already follows the ROS convention (x forward, y left, z up) and is published unchanged. Sensor frames are published as <code>&lt;modality&gt;_&lt;sensor id&gt;</code>, e.g. <code>lidar_top_left</code> or <code>radar_front_left</code>, because a bare sensor ID is not unique across modalities.</p>
 <table class="markdownTable">
 <tr class="markdownTableHead">

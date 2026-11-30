@@ -28,7 +28,7 @@
  <tbody>
  <tr id="projectrow">
   <td id="projectalign">
-   <div id="projectname">autonomy_datasets<span id="projectnumber">&#160;v1.7.0</span>
+   <div id="projectname">autonomy_datasets<span id="projectnumber">&#160;v1.8.0</span>
    </div>
   </td>
  </tr>
@@ -107,10 +107,10 @@ $(function(){initNavTree('index.html',''); initResizable(true); });
 <blockquote class="doxtable">
 <p>&zwj;This repository will be part of the <b>Autonomy.Hub Ecosystem</b> </p>
 </blockquote>
-<p>As part of the Autonomy.Hub Ecosystem, <b>Autonomy.Datasets</b> enables the Automated Driving community to easily test their automated driving building blocks across different datasets:</p>
+<p>As part of the Autonomy.Hub Ecosystem, <b>Autonomy.Datasets</b> makes heterogeneous automated driving datasets available for evaluation</p>
 <ul>
 <li>🔄 <b>Unified ROS 2 Interface</b>: Work with multiple datasets using the benefits of the ROS 2 ecosystem</li>
-<li>📊 <b>Comprehensive Benchmarks</b>: Use the provided datasets with <a href="https://github.com/thinking-cars/autonomy_benchmarks">Autonomy.Benchmarks</a> to benchmark building blocks across different automated driving tasks</li>
+<li>📊 <b>Ready for Benchmarking</b>: Evaluate your building blocks on these datasets with <a href="https://github.com/thinking-cars/autonomy_evaluation">Autonomy.Evaluation</a>, part of the Autonomy.Benchmarks suite.</li>
 <li>⚡ <b>Efficient Data Pipeline</b>: Preprocessed Rosbag files ensure fast execution during development</li>
 <li>🐳 <b>Dockerized Environment</b>: Reproducible setup with all dependencies included</li>
 <li>🔌 <b>Modular Architecture</b>: Easy integration with other ROS 2 packages</li>
@@ -131,7 +131,7 @@ Supported Datasets</h1>
 <tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><a href="docs/IMPLEMENTATION.md#man-truckscenes-dataset"><b>MAN TruckScenes</b></a>   </td><td class="markdownTableBodyNone">July 2024   </td><td class="markdownTableBodyNone">Germany   </td><td class="markdownTableBodyNone">747 scenes of 20 seconds each, annotated at 2 Hz with 6 lidars, 6 radars and 4 cameras   </td><td class="markdownTableBodyNone"><img src="./docs/assets/rviz_truckscenes.png" alt="Rviz Screenshot MAN TruckScenes Dataset" class="inline"/>    </td></tr>
 <tr class="markdownTableRowEven">
-<td class="markdownTableBodyNone"><a href="docs/IMPLEMENTATION.md#nvidia-physicalai-av-dataset"><b>NVIDIA Physical AI AV Dataset (Alpamayo)</b></a>   </td><td class="markdownTableBodyNone">October 2025   </td><td class="markdownTableBodyNone">United States, Germany, France, Italy, Sweden, Spain, Portugal, Greece, Austria, Finland, Croatia, Netherlands, Denmark, Slovenia, Estonia, Slovakia, Belgium, Czechia, Lithuania, Poland, Romania, Luxembourg, Latvia, Hungary, Bulgaria   </td><td class="markdownTableBodyNone">approx. 17.016.400 samples from 85.082 clips, each 20 seconds (10 Hz) with 1 lidar, 7 cameras and up to 10 radars   </td><td class="markdownTableBodyNone"><img src="./docs/assets/rviz_nvidia_physicalai_av_dataset.png" alt="Rviz Screenshot PhysicalAI AV Dataset" class="inline"/>    </td></tr>
+<td class="markdownTableBodyNone"><a href="docs/IMPLEMENTATION.md#nvidia-physicalai-av-dataset"><b>NVIDIA Physical AI AV Dataset (Alpamayo)</b></a>   </td><td class="markdownTableBodyNone">October 2025   </td><td class="markdownTableBodyNone">United States, Germany, France, Italy, Sweden, Spain, Portugal, Greece, Austria, Finland, Croatia, Netherlands, Denmark, Slovenia, Estonia, Slovakia, Belgium, Czechia, Lithuania, Poland, Romania, Luxembourg, Latvia, Hungary, Bulgaria   </td><td class="markdownTableBodyNone">approx. 31.371.200 samples from 156.856 clips, each 20 seconds (10 Hz) with 1 lidar, 7 cameras and up to 10 radars   </td><td class="markdownTableBodyNone"><img src="./docs/assets/rviz_nvidia_physicalai_av_dataset.png" alt="Rviz Screenshot PhysicalAI AV Dataset" class="inline"/>    </td></tr>
 <tr class="markdownTableRowOdd">
 <td class="markdownTableBodyNone"><a href="docs/IMPLEMENTATION.md#driving-dataset"><b>DrivIng</b></a>   </td><td class="markdownTableBodyNone">January 2026   </td><td class="markdownTableBodyNone">Germany (Ingolstadt)   </td><td class="markdownTableBodyNone">3 sequences (day, dusk, night) at 10 Hz with 1 lidar and 6 cameras   </td><td class="markdownTableBodyNone"><img src="./docs/assets/rviz_driving.png" alt="Rviz Screenshot DrivIng Dataset" class="inline"/>    </td></tr>
 <tr class="markdownTableRowEven">
@@ -151,10 +151,10 @@ Supported Datasets</h1>
 <div class="fragment"><div class="line">xhost +local:  # allow graphical output for RViz visualization</div>
 <div class="line">DATASET_DIR=&quot;$HOME/datasets&quot;  # adapt this to your dataset location</div>
 <div class="line">docker run --rm -it --gpus all --env=DISPLAY --volume=/tmp/.X11-unix:/tmp/.X11-unix:rw --volume $DATASET_DIR:/datasets ghcr.io/thinking-cars/autonomy_datasets:latest bash</div>
-</div><!-- fragment --><p>Run the following command in the container to visualize samples from the <a href="./docs/IMPLEMENTATION.md#fzi-aura-dataset">FZI-AURA</a> dataset:</p>
+</div><!-- fragment --><p>Run the following command in the container to visualize samples from the <a href="./docs/IMPLEMENTATION.md#fzi-aura-dataset">FZI-AURA</a> dataset. Accept its terms on <a href="https://huggingface.co/datasets/fzi-forschungszentrum-informatik/FZI-AURA">Hugging Face</a> first::</p>
 <div class="fragment"><div class="line">hf auth login  # login with your HuggingFace account</div>
 <div class="line">ros2 launch autonomy_datasets autonomy_datasets.launch.py</div>
-</div><!-- fragment --><p>This will download all selected scenes sequentially, write samples into Rosbags at <code>$DATASET_DIR/nvidia_physicalai_av_dataset/bags/&lt;version&gt;</code> while visualizing samples in Rviz. Rosbags are stored in a subfolder named after the version of the dataset conversion. Existing Rosbags of the current version are replayed instead of being generated again; a new version generates its Rosbags into its own subfolder.</p>
+</div><!-- fragment --><p>This downloads the selected scenes (by default one annotated scene with the full sensor suite) and writes their samples into Rosbags at <code>$DATASET_DIR/fzi_aura/bags/&lt;version&gt;</code> while visualizing them in RViz. Rosbags are stored in a subfolder named after the version of the dataset conversion. Existing Rosbags of the current version are replayed instead of being generated again; a new version generates its Rosbags into its own subfolder. Each Rosbag stores the ID of its scene and the parameters its samples were generated with, e.g. the topic filter or an image scale, in its metadata (<code>custom_data</code> in <code>metadata.yaml</code>), and continuing the Rosbag generation with <code>continue:=true</code> warns about stored Rosbags that were generated with other parameters. With <code>replay_only:=true</code>, existing Rosbags are replayed without requiring the raw data of the dataset, e.g. on a machine that holds only the Rosbags. Rosbags can also be streamed from an S3 bucket via <code>rosbag_s3_url</code>, downloading only the topics that are published (see <a href="autonomy_datasets/README.md#streaming-rosbags-from-s3"><code>autonomy_datasets</code></a>).</p>
 <h1><a class="anchor" id="autotoc_md3"></a>
 💻 Development</h1>
 <h2><a class="anchor" id="autotoc_md4"></a>
@@ -216,9 +216,10 @@ Run Tests</h2>
 <p>This repository provides tools and interfaces for working with autonomous driving datasets. <b>The actual datasets (nuScenes, Waymo Open Dataset, etc.) are NOT included and must be obtained separately.</b></p>
 <p><b>Before using any dataset, you MUST:</b></p><ul>
 <li>Register and accept the terms of use for each dataset you wish to use</li>
-<li>Download the datasets from their official sources</li>
+<li>Obtain the dataset from its official source, manually or through the download the adapter performs for you</li>
 <li>Comply with all licensing terms and conditions of the respective dataset providers</li>
 </ul>
+<p>Dataset licenses differ, and do not generally permit commercial use (see the dataset-specific requirements below). The Apache-2.0 license of this repository does not extend to the datasets: check the license of each dataset before any commercial use, including the evaluation of commercial products.</p>
 <p><b>Dataset-specific requirements:</b></p><ul>
 <li><b>nuScenes</b>: Register at <a href="https://www.nuscenes.org/nuscenes">nuScenes.org</a> and agree to the <a href="https://www.nuscenes.org/terms-of-use">nuScenes Terms of Use</a></li>
 <li><b>Waymo Open Dataset</b>: Register at <a href="https://waymo.com/open">Waymo Open Dataset</a> and agree to their <a href="https://waymo.com/open/terms">License Agreement</a></li>

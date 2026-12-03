@@ -63,6 +63,16 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes \
   rosbag_s3_url:=s3://<bucket>/<prefix> s3_endpoint_url:=https://<minio server>:9000
 ```
 
+With `replay_rosbags`, only the named rosbags of the split are replayed, e.g. the scenes a benchmark
+selects, so that the others are not transferred either. A rosbag is named by its directory, i.e.
+`<dataset>_<split>_<index>_<scene>`; names of no stored rosbag are reported and skipped.
+
+```bash
+ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes dataset_split:=mini_val \
+  rosbag_s3_url:=s3://<bucket>/<prefix> s3_endpoint_url:=https://<minio server>:9000 \
+  replay_rosbags:=nuscenes_mini_val_00001_scene-0061,nuscenes_mini_val_00003_scene-0553
+```
+
 A rosbag can only be downloaded selectively if each of its messages is stored in an MCAP chunk of
 its own, which is how rosbags are written (see `chunkSize` in
 [`mcap_storage_config.yaml`](config/mcap_storage_config.yaml)). Rosbags written with larger chunks
@@ -91,6 +101,7 @@ flowchart LR
 | `dataset` | `string` | `waymo_open_dataset` | name of the dataset to use |
 | `include_topics` | `string[]` | `[*]` | patterns of the topics of the dataset to publish, e.g. 'camera_*' or 'object_list/lidar_01'; '*' matches any characters, including '/', and a pattern also matches the topics below the namespace it names; '/clock' is always published |
 | `exclude_topics` | `string[]` | `[]` | patterns of the topics of the dataset not to publish, even if they match 'include_topics', e.g. 'radar_*' or 'object_list/*/meta_info' |
+| `replay_rosbags` | `string` | - | comma-separated names of the existing rosbags of the split to replay, e.g. 'nuscenes_mini_val_00001_scene-0061'; all rosbags of the split if empty; implies 'replay_only:=true' |
 | `rosbag_s3_url` | `string` | - | S3 URI of a datasets directory to stream existing rosbags from instead of reading them from 'datasets_path', e.g. 's3://bucket/datasets'; credentials are read from the environment variables 'AWS_ACCESS_KEY_ID' and 'AWS_SECRET_ACCESS_KEY'; implies 'replay_only:=true' |
 | `s3_endpoint_url` | `string` | - | URL of the S3 server to stream rosbags from, e.g. 'https://minio.example.com:9000'; taken from the environment variable 'AWS_ENDPOINT_URL' if empty |
 | `dataset_split` | `string` | `validation_mini` | split of the dataset to use |
@@ -160,6 +171,7 @@ flowchart LR
 | `continue` | `"false"` | continue writing rosbags of the scenes not stored yet without replaying existing rosbags |
 | `overwrite_rosbag` | `"false"` | overwrite existing rosbag instead of replaying |
 | `replay_only` | `"false"` | only replay existing rosbags, which does not require the raw data of the dataset |
+| `replay_rosbags` | `""` | comma-separated names of the existing rosbags of the split to replay; all if empty; implies replay_only:=true |
 | `rosbag_s3_url` | `""` | S3 URI of a datasets directory to stream existing rosbags from, e.g. 's3://bucket/datasets'; implies replay_only:=true |
 | `s3_endpoint_url` | `""` | URL of the S3 server to stream rosbags from (environment variable 'AWS_ENDPOINT_URL' if empty) |
 | `wait_for_ack` | `"false"` | wait for subscriber acknowledgement after publishing |

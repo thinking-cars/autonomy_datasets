@@ -23,6 +23,7 @@ services:
       REPLAY_ROSBAGS: ""
       ROSBAG_S3_URL: ""
       S3_ENDPOINT_URL: ""
+      S3_VERIFY_TLS: true
       WAIT_FOR_ACK: false
       LOOP: false
       RVIZ: yes
@@ -50,6 +51,7 @@ services:
           $${REPLAY_ROSBAGS:+replay_rosbags:=$${REPLAY_ROSBAGS}} \
           $${ROSBAG_S3_URL:+rosbag_s3_url:=$${ROSBAG_S3_URL}} \
           $${S3_ENDPOINT_URL:+s3_endpoint_url:=$${S3_ENDPOINT_URL}} \
+          s3_verify_tls:=$${S3_VERIFY_TLS} \
           wait_for_ack:=$${WAIT_FOR_ACK} \
           loop:=$${LOOP} \
           rviz:=$${RVIZ} \

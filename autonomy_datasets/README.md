@@ -73,6 +73,11 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes data
   replay_rosbags:=nuscenes_mini_val_00001_scene-0061,nuscenes_mini_val_00003_scene-0553
 ```
 
+The TLS certificate of the S3 server is verified. For a server whose certificate does not verify,
+e.g. a self-signed one, either trust its certificate authority with the environment variable
+`AWS_CA_BUNDLE`, or turn the verification off with `s3_verify_tls:=false`, which exposes the
+connection, including the credentials, to whoever can intercept it.
+
 A rosbag can only be downloaded selectively if each of its messages is stored in an MCAP chunk of
 its own, which is how rosbags are written (see `chunkSize` in
 [`mcap_storage_config.yaml`](config/mcap_storage_config.yaml)). Rosbags written with larger chunks
@@ -103,6 +108,7 @@ flowchart LR
 | `exclude_topics` | `string[]` | `[]` | patterns of the topics of the dataset not to publish, even if they match 'include_topics', e.g. 'radar_*' or 'object_list/*/meta_info' |
 | `rosbag_s3_url` | `string` | - | S3 URI of a datasets directory to stream existing rosbags from instead of reading them from 'datasets_path', e.g. 's3://bucket/datasets'; credentials are read from the environment variables 'AWS_ACCESS_KEY_ID' and 'AWS_SECRET_ACCESS_KEY'; implies 'replay_only:=true' |
 | `s3_endpoint_url` | `string` | - | URL of the S3 server to stream rosbags from, e.g. 'https://minio.example.com:9000'; taken from the environment variable 'AWS_ENDPOINT_URL' if empty |
+| `s3_verify_tls` | `bool` | `true` | whether to verify the TLS certificate of the S3 server to stream rosbags from; disable only for a server whose certificate does not verify, e.g. a self-signed one |
 | `dataset_split` | `string` | `validation_mini` | split of the dataset to use |
 | `start_paused` | `bool` | `false` | whether to start playback paused, publishing samples only when they are requested via the 'request_samples' service |
 | `target_frame_rate` | `float` | `0.0` | playback speed multiplier based on recorded timestamps (1.0 = real-time, 2.0 = double speed, 0.0 = unlimited) |
@@ -174,6 +180,7 @@ flowchart LR
 | `replay_rosbags` | `""` | comma-separated names of the existing rosbags of the split to replay; all if empty; implies replay_only:=true |
 | `rosbag_s3_url` | `""` | S3 URI of a datasets directory to stream existing rosbags from, e.g. 's3://bucket/datasets'; implies replay_only:=true |
 | `s3_endpoint_url` | `""` | URL of the S3 server to stream rosbags from (environment variable 'AWS_ENDPOINT_URL' if empty) |
+| `s3_verify_tls` | `"true"` | verify the TLS certificate of the S3 server; 'false' only for one whose certificate does not verify, e.g. a self-signed one |
 | `wait_for_ack` | `"false"` | wait for subscriber acknowledgement after publishing |
 | `loop` | `"false"` | restart from the beginning after publishing all samples |
 | `rviz` | `"yes"` | start rviz for visualization |

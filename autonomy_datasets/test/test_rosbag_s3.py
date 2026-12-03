@@ -308,3 +308,25 @@ class TestTopicFilter(RosbagS3TestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestS3Verification(unittest.TestCase):
+    """The TLS certificate of the S3 server is verified, unless that is turned off ('s3_verify_tls')."""
+
+    def _client_options(self, **kwargs) -> dict:
+        """Return the options the boto3 client of an S3 storage is created with."""
+        from unittest import mock
+
+        with mock.patch("boto3.client") as client:
+            S3Storage(endpoint_url="https://minio.example.com:9000", **kwargs)
+        return client.call_args.kwargs
+
+    def test_verifies_the_certificate_by_default(self):
+        """A certificate that does not verify fails the connection."""
+        self.assertIs(self._client_options()["verify"], True)
+
+    def test_accepts_any_certificate_if_turned_off(self):
+        """E.g. a self-signed one."""
+        options = self._client_options(verify_tls=False)
+        self.assertIs(options["verify"], False)
+        self.assertEqual(options["endpoint_url"], "https://minio.example.com:9000")

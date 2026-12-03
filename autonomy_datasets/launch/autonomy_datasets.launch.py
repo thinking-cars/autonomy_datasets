@@ -86,6 +86,12 @@ def generate_launch_description():
             description="only replay existing rosbags, which does not require the raw data of the dataset",
         ),
         DeclareLaunchArgument(
+            "replay_rosbags",
+            default_value="",
+            description="comma-separated names of the existing rosbags of the split to replay; all if empty; "
+            "implies replay_only:=true",
+        ),
+        DeclareLaunchArgument(
             "rosbag_s3_url",
             default_value="",
             description="S3 URI of a datasets directory to stream existing rosbags from, e.g. 's3://bucket/datasets'; "
@@ -95,6 +101,12 @@ def generate_launch_description():
             "s3_endpoint_url",
             default_value="",
             description="URL of the S3 server to stream rosbags from (environment variable 'AWS_ENDPOINT_URL' if empty)",
+        ),
+        DeclareLaunchArgument(
+            "s3_verify_tls",
+            default_value="true",
+            description="verify the TLS certificate of the S3 server; 'false' only for one whose certificate "
+            "does not verify, e.g. a self-signed one",
         ),
         DeclareLaunchArgument(
             "wait_for_ack",
@@ -169,8 +181,10 @@ def generate_launch_description():
                 {"continue": LaunchConfiguration("continue")},
                 {"overwrite_rosbag": LaunchConfiguration("overwrite_rosbag")},
                 {"replay_only": LaunchConfiguration("replay_only")},
+                {"replay_rosbags": LaunchConfiguration("replay_rosbags")},
                 {"rosbag_s3_url": LaunchConfiguration("rosbag_s3_url")},
                 {"s3_endpoint_url": LaunchConfiguration("s3_endpoint_url")},
+                {"s3_verify_tls": LaunchConfiguration("s3_verify_tls")},
                 {"wait_for_ack": LaunchConfiguration("wait_for_ack")},
                 {"loop": LaunchConfiguration("loop")},
             ],

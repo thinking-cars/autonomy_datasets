@@ -101,7 +101,6 @@ flowchart LR
 | `dataset` | `string` | `waymo_open_dataset` | name of the dataset to use |
 | `include_topics` | `string[]` | `[*]` | patterns of the topics of the dataset to publish, e.g. 'camera_*' or 'object_list/lidar_01'; '*' matches any characters, including '/', and a pattern also matches the topics below the namespace it names; '/clock' is always published |
 | `exclude_topics` | `string[]` | `[]` | patterns of the topics of the dataset not to publish, even if they match 'include_topics', e.g. 'radar_*' or 'object_list/*/meta_info' |
-| `replay_rosbags` | `string` | - | comma-separated names of the existing rosbags of the split to replay, e.g. 'nuscenes_mini_val_00001_scene-0061'; all rosbags of the split if empty; implies 'replay_only:=true' |
 | `rosbag_s3_url` | `string` | - | S3 URI of a datasets directory to stream existing rosbags from instead of reading them from 'datasets_path', e.g. 's3://bucket/datasets'; credentials are read from the environment variables 'AWS_ACCESS_KEY_ID' and 'AWS_SECRET_ACCESS_KEY'; implies 'replay_only:=true' |
 | `s3_endpoint_url` | `string` | - | URL of the S3 server to stream rosbags from, e.g. 'https://minio.example.com:9000'; taken from the environment variable 'AWS_ENDPOINT_URL' if empty |
 | `dataset_split` | `string` | `validation_mini` | split of the dataset to use |
@@ -118,6 +117,7 @@ flowchart LR
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |
 | `origin_lon` | `float` | `0.0` | WGS84 longitude of the current scene's map origin |
+| `replay_rosbags` | `string` | - | comma-separated names of the existing rosbags of the split to replay, e.g. 'nuscenes_mini_val_00001_scene-0061'; all rosbags of the split if empty; implies 'replay_only:=true' |
 | `waymo_lidar_object_list_filter_cam_front` | `bool` | `false` | use only objects covered by front camera |
 | `waymo_min_lidar_points_in_bbox` | `int` | `1` | minimum number of lidar points required in a bounding box |
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |

@@ -19,6 +19,7 @@ openadservice:
     CONTINUE: false
     OVERWRITE_ROSBAG: false
     REPLAY_ONLY: false
+    REPLAY_ROSBAGS: 
     ROSBAG_S3_URL: 
     S3_ENDPOINT_URL: 
     WAIT_FOR_ACK: false
@@ -45,6 +46,7 @@ openadservice:
       continue:=${CONTINUE} \
       overwrite_rosbag:=${OVERWRITE_ROSBAG} \
       replay_only:=${REPLAY_ONLY} \
+      ${REPLAY_ROSBAGS:+replay_rosbags:=${REPLAY_ROSBAGS}} \
       ${ROSBAG_S3_URL:+rosbag_s3_url:=${ROSBAG_S3_URL}} \
       ${S3_ENDPOINT_URL:+s3_endpoint_url:=${S3_ENDPOINT_URL}} \
       wait_for_ack:=${WAIT_FOR_ACK} \

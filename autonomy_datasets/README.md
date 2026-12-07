@@ -63,6 +63,21 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes \
   rosbag_s3_url:=s3://<bucket>/<prefix> s3_endpoint_url:=https://<minio server>:9000
 ```
 
+With `replay_rosbags`, only the named rosbags of the split are replayed, e.g. the scenes a benchmark
+selects, so that the others are not transferred either. A rosbag is named by its directory, i.e.
+`<dataset>_<split>_<index>_<scene>`; names of no stored rosbag are reported and skipped.
+
+```bash
+ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes dataset_split:=mini_val \
+  rosbag_s3_url:=s3://<bucket>/<prefix> s3_endpoint_url:=https://<minio server>:9000 \
+  replay_rosbags:=nuscenes_mini_val_00001_scene-0061,nuscenes_mini_val_00003_scene-0553
+```
+
+The TLS certificate of the S3 server is verified. For a server whose certificate does not verify,
+e.g. a self-signed one, either trust its certificate authority with the environment variable
+`AWS_CA_BUNDLE`, or turn the verification off with `s3_verify_tls:=false`, which exposes the
+connection, including the credentials, to whoever can intercept it.
+
 A rosbag can only be downloaded selectively if each of its messages is stored in an MCAP chunk of
 its own, which is how rosbags are written (see `chunkSize` in
 [`mcap_storage_config.yaml`](config/mcap_storage_config.yaml)). Rosbags written with larger chunks
@@ -93,6 +108,7 @@ flowchart LR
 | `exclude_topics` | `string[]` | `[]` | patterns of the topics of the dataset not to publish, even if they match 'include_topics', e.g. 'radar_*' or 'object_list/*/meta_info' |
 | `rosbag_s3_url` | `string` | - | S3 URI of a datasets directory to stream existing rosbags from instead of reading them from 'datasets_path', e.g. 's3://bucket/datasets'; credentials are read from the environment variables 'AWS_ACCESS_KEY_ID' and 'AWS_SECRET_ACCESS_KEY'; implies 'replay_only:=true' |
 | `s3_endpoint_url` | `string` | - | URL of the S3 server to stream rosbags from, e.g. 'https://minio.example.com:9000'; taken from the environment variable 'AWS_ENDPOINT_URL' if empty |
+| `s3_verify_tls` | `bool` | `true` | whether to verify the TLS certificate of the S3 server to stream rosbags from; disable only for a server whose certificate does not verify, e.g. a self-signed one |
 | `dataset_split` | `string` | `validation_mini` | split of the dataset to use |
 | `start_paused` | `bool` | `false` | whether to start playback paused, publishing samples only when they are requested via the 'request_samples' service |
 | `target_frame_rate` | `float` | `0.0` | playback speed multiplier based on recorded timestamps (1.0 = real-time, 2.0 = double speed, 0.0 = unlimited) |
@@ -107,6 +123,7 @@ flowchart LR
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |
 | `origin_lon` | `float` | `0.0` | WGS84 longitude of the current scene's map origin |
+| `replay_rosbags` | `string` | - | comma-separated names of the existing rosbags of the split to replay, e.g. 'nuscenes_mini_val_00001_scene-0061'; all rosbags of the split if empty; implies 'replay_only:=true' |
 | `waymo_lidar_object_list_filter_cam_front` | `bool` | `false` | use only objects covered by front camera |
 | `waymo_min_lidar_points_in_bbox` | `int` | `1` | minimum number of lidar points required in a bounding box |
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
@@ -160,8 +177,10 @@ flowchart LR
 | `continue` | `"false"` | continue writing rosbags of the scenes not stored yet without replaying existing rosbags |
 | `overwrite_rosbag` | `"false"` | overwrite existing rosbag instead of replaying |
 | `replay_only` | `"false"` | only replay existing rosbags, which does not require the raw data of the dataset |
+| `replay_rosbags` | `""` | comma-separated names of the existing rosbags of the split to replay; all if empty; implies replay_only:=true |
 | `rosbag_s3_url` | `""` | S3 URI of a datasets directory to stream existing rosbags from, e.g. 's3://bucket/datasets'; implies replay_only:=true |
 | `s3_endpoint_url` | `""` | URL of the S3 server to stream rosbags from (environment variable 'AWS_ENDPOINT_URL' if empty) |
+| `s3_verify_tls` | `"true"` | verify the TLS certificate of the S3 server; 'false' only for one whose certificate does not verify, e.g. a self-signed one |
 | `wait_for_ack` | `"false"` | wait for subscriber acknowledgement after publishing |
 | `loop` | `"false"` | restart from the beginning after publishing all samples |
 | `rviz` | `"yes"` | start rviz for visualization |

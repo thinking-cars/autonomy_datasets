@@ -537,6 +537,36 @@ def find_existing_rosbags(
     )
 
 
+def rosbag_name(bag_path: str) -> str:
+    """Returns the name of a rosbag, i.e. the name of its directory, of a local path or an S3 URI."""
+    return os.path.basename(bag_path.rstrip("/"))
+
+
+def parse_rosbag_names(value: str) -> list[str]:
+    """Returns the rosbag names of a comma-separated list, e.g. of the 'replay_rosbags' parameter."""
+    return list(dict.fromkeys(name.strip() for name in value.split(",") if name.strip()))
+
+
+def select_rosbags(existing_bags: list[str], names: list[str]) -> Tuple[list[str], list[str]]:
+    """Selects the rosbags to replay among the existing ones by their names.
+
+    Args:
+        existing_bags: Paths or S3 URIs of the existing rosbags, e.g. of ``find_existing_rosbags``.
+        names: Names of the rosbags to replay, e.g. ``nuscenes_v1.0-mini_00001_scene-0061``; all
+            existing rosbags are selected if empty.
+
+    Returns:
+        The selected rosbags in the order of ``existing_bags``, and the names that match no
+        existing rosbag.
+    """
+    if not names:
+        return list(existing_bags), []
+    wanted = set(names)
+    selected = [bag for bag in existing_bags if rosbag_name(bag) in wanted]
+    found = {rosbag_name(bag) for bag in selected}
+    return selected, [name for name in names if name not in found]
+
+
 def get_latest_stored_scene_index(existing_bags: list[str], dataset: str, dataset_split: str) -> int:
     """Return the highest stored 1-based scene index encoded in rosbag directory names."""
     if not existing_bags:

@@ -16,7 +16,9 @@ requested topics.
 
 The rosbags are stored in S3 with the same layout as below ``datasets_path``, i.e. in
 ``<url>/<dataset>/bags/<version>/<rosbag>/``. The credentials of the S3 server are read from the
-standard environment variables ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY``.
+standard environment variables ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY``. The TLS
+certificate of the S3 server is verified, unless that is turned off for a server whose certificate
+does not verify, e.g. a self-signed one.
 """
 
 import heapq
@@ -85,7 +87,7 @@ def join_s3_uri(uri: str, *parts: str) -> str:
 class S3Storage:
     """Reads objects and object listings of an S3 server."""
 
-    def __init__(self, endpoint_url: Optional[str] = None, client: Optional[Any] = None):
+    def __init__(self, endpoint_url: Optional[str] = None, client: Optional[Any] = None, verify_tls: bool = True):
         """Connects to an S3 server.
 
         Args:
@@ -93,15 +95,24 @@ class S3Storage:
                 URL, the endpoint is taken from the environment variable ``AWS_ENDPOINT_URL``, or
                 AWS S3 is used.
             client: S3 client to use instead of a ``boto3`` client, e.g. in tests.
+            verify_tls: Whether the TLS certificate of the S3 server is verified; without, any
+                certificate is accepted, e.g. a self-signed one, which exposes the connection to
+                whoever can intercept it.
         """
         if client is None:
             # imported here, so that boto3 is only required if rosbags are streamed from S3
             import boto3
             from botocore.config import Config
 
+            if not verify_tls:
+                import urllib3
+
+                # otherwise every request of the replay warns about the unverified certificate
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             client = boto3.client(
                 "s3",
                 endpoint_url=endpoint_url or None,
+                verify=verify_tls,
                 config=Config(
                     retries={"max_attempts": 5, "mode": "standard"},
                     max_pool_connections=max(METADATA_DOWNLOAD_WORKERS, PREFETCHED_REQUESTS) + 1,

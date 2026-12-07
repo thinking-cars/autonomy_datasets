@@ -780,6 +780,18 @@ class AutonomyDatasets(Node):
         # start publishing samples form dataset
         try:
             self.publish_data()
+        except BaseException as error:
+            # a request being processed blocks the executor's shutdown below until it is answered, and
+            # without the publish loop nothing answers it: it is answered as failed, so that the client
+            # learns why and the error is raised rather than the node hanging
+            if isinstance(error, SystemExit):
+                failure = "the node stopped with a fatal error, see its log"
+            elif isinstance(error, KeyboardInterrupt):
+                failure = "the node was interrupted"
+            else:
+                failure = f"{type(error).__name__}: {error}"
+            self.playback.stop(failure=failure)
+            raise
         finally:
             self._playback_executor.shutdown()
             self._playback_spin_thread.join()

@@ -113,6 +113,8 @@ class PlaybackController:
         self._request_controlled = start_paused
         self._request: Optional[_SampleRequest] = None
         self._stopped = False
+        # why playback failed, which every request is answered with once it has stopped
+        self._failure: Optional[str] = None
         self._waiting_log_delay_s = waiting_log_delay_s
         # start of the current wait for a request, and whether it has been logged; a wait ends with
         # the next request, and only the first one is logged at once
@@ -191,12 +193,23 @@ class PlaybackController:
                 message = "reached the end of the dataset"
             self._complete_request(message, end_of_dataset=True)
 
-    def stop(self) -> None:
-        """Stop playback control, releasing the publish loop and any pending request."""
+    def stop(self, failure: Optional[str] = None) -> None:
+        """Stop playback control, releasing the publish loop and any pending request.
+
+        Args:
+            failure (Optional[str], optional): why playback failed, e.g. the publish loop raised; the
+                pending request and every further one are then answered as failed with it, even one
+                for all remaining samples, which stopping otherwise completes
+        """
         with self._condition:
+            if failure is not None and not self._stopped:
+                self._failure = failure
             self._stopped = True
             if self._request is not None:
-                self._complete_request("playback stopped")
+                if self._failure is not None:
+                    self._complete_request(f"playback failed: {self._failure}", failed=True)
+                else:
+                    self._complete_request("playback stopped")
             self._condition.notify_all()
 
     # -- service interface --------------------------------------------------------------------
@@ -218,6 +231,8 @@ class PlaybackController:
         with self._condition:
             if mode not in REQUEST_MODES:
                 return SampleRequestResult(success=False, message=f"unknown request mode '{mode}'")
+            if self._failure is not None:
+                return SampleRequestResult(success=False, message=f"playback failed: {self._failure}")
             if self._stopped:
                 return SampleRequestResult(success=False, message="playback has finished, no more samples can be published")
             if self._request is not None:
@@ -264,7 +279,7 @@ class PlaybackController:
         if not request.pending_sample_ids:
             self._complete_request(f"published {len(request.published_sample_ids)} sample(s)")
 
-    def _complete_request(self, message: str, end_of_dataset: bool = False) -> None:
+    def _complete_request(self, message: str, end_of_dataset: bool = False, failed: bool = False) -> None:
         """Complete the active request with the samples published for it.
 
         Must be called with the lock held.
@@ -272,6 +287,7 @@ class PlaybackController:
         Args:
             message (str): description of the outcome
             end_of_dataset (bool, optional): whether the last sample of the pass has been published
+            failed (bool, optional): whether the request failed regardless of the samples published
         """
         request = self._request
         assert request is not None
@@ -284,7 +300,10 @@ class PlaybackController:
         if request.remaining_samples > 0:
             message += f"; {request.remaining_samples} requested sample(s) were not published"
         request.result = SampleRequestResult(
-            success=not request.missed_sample_ids and not request.pending_sample_ids and request.remaining_samples <= 0,
+            success=not failed
+            and not request.missed_sample_ids
+            and not request.pending_sample_ids
+            and request.remaining_samples <= 0,
             message=message,
             published_sample_ids=list(request.published_sample_ids),
             published_scene_ids=list(request.published_scene_ids),

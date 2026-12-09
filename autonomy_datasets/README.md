@@ -35,7 +35,9 @@ their names: a topic is published if it matches any pattern of `include_topics` 
 `*` also matches `/`, and a pattern also matches the topics below the namespace it names, e.g.
 `object_list/lidar_01` also matches `object_list/lidar_01/meta_info`. The data of topics that are
 not published is not loaded, and the same selection applies when replaying rosbags, also with
-`replay_only:=true`.
+`replay_only:=true`. Datasets generated from custom rosbags publish the recorded topics under their
+recorded names, unless they are remapped with `custom_rosbags_topic_remappings`, and are selected by
+these names, e.g. `exclude_topics: ["drivers/*/image/compressed"]`.
 
 ```yaml
 /**/*:
@@ -155,6 +157,10 @@ flowchart LR
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
 | `fzi_aura_lanelet2_lane_width` | `float` | `3.5` | assumed lane width in meters used to synthesize the lane boundaries of OpenStreetMap roads |
 | `fzi_aura_overpass_url` | `string` | `https://overpass-api.de/api/interpreter` | Overpass API endpoint the OpenStreetMap roads of the FZI-AURA Lanelet2 maps are fetched from |
+| `custom_rosbags_sample_period_seconds` | `float` | `0.1` | period of the samples of the custom rosbags in seconds; the messages received within a period are published as one sample, timestamped at the end of the period |
+| `custom_rosbags_rosbag_duration_seconds` | `float` | `20.0` | duration of each rosbag scene a custom rosbag is split into in seconds; 0.0 converts each custom rosbag into a single scene |
+| `custom_rosbags_use_recorded_clock` | `bool` | `true` | whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. in simulation, by the recorded clock instead of by the receive timestamps of the messages |
+| `custom_rosbags_topic_remappings` | `string[]` | `[]` | remappings of recorded topics of the custom rosbags to the topics they are published on, e.g. '/localization/ego_data:=ego_data' |
 
 ## Launch Files
 

@@ -15,6 +15,7 @@ import re
 import shutil
 import tempfile
 import time
+from unittest import mock
 
 import rosbag2_py
 import yaml
@@ -23,10 +24,13 @@ from autonomy_datasets.autonomy_datasets import DATASET_ADAPTERS
 from autonomy_datasets.datasets.rosbag.rosbag import find_existing_rosbags, get_rosbag_root_dir
 from autonomy_datasets_msgs.msg import ObjectListMetaInfo
 from autonomy_datasets_msgs.srv import RequestSamples
+from custom_rosbag_recordings import write_recording
 from dataset_test_base import DatasetNodeTestBase
 from perception_msgs.msg import EgoData, ObjectList
 from rclpy.serialization import deserialize_message
 from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import Imu, PointCloud2
+from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 
 # Timeout for a recording run to generate all samples and close its rosbag.
@@ -340,3 +344,42 @@ class TestNuscenesRosbagRoundtrip(RosbagRoundtripTestBase):
         "/object_list/camera_01": ObjectList,
         "/object_list/camera_01/meta_info": ObjectListMetaInfo,
     }
+
+
+# a dataset generated from a synthetic recording, which the test writes itself, so that the
+# round-trip of datasets generated from custom rosbags is tested without a mounted dataset
+CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG = """\
+/**/*:
+  ros__parameters:
+    dataset: custom_rosbags
+    dataset_split: test_drive
+    custom_rosbags_sample_period_seconds: 0.1
+    custom_rosbags_rosbag_duration_seconds: 1.0
+    custom_rosbags_topic_remappings: ["/localization/ego_data:=ego_data"]
+"""
+
+
+class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
+    """Record-then-replay round-trip test for a dataset generated from a custom rosbag."""
+
+    __test__ = True
+    DATASET = "custom_rosbags"
+    ROUNDTRIP_CONFIG = CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG
+    # recorded topics of any message type are published with their recorded names, unless remapped
+    ROUNDTRIP_TOPICS = {
+        "/clock": Clock,
+        "/tf": TFMessage,
+        "/tf_static": TFMessage,
+        "/robot_description": String,
+        "/ego_data": EgoData,
+        "/sensors/imu": Imu,
+        "/sensors/lidar": PointCloud2,
+    }
+
+    def setUp(self):
+        """Provide a datasets directory holding a synthetic recording instead of a mounted dataset."""
+        datasets_path = tempfile.mkdtemp(prefix="custom_rosbags_datasets_")
+        self.addCleanup(shutil.rmtree, datasets_path, ignore_errors=True)
+        write_recording(os.path.join(datasets_path, self.DATASET, "test_drive", "recording"))
+        with mock.patch.dict(os.environ, {"DATASETS_PATH": datasets_path}):
+            super().setUp()

@@ -28,6 +28,19 @@
   <exec_depend>rosidl_runtime_py</exec_depend>
   <exec_depend>rviz2</exec_depend>
 
+  <!-- message types of custom rosbags, see docs/IMPLEMENTATION.md#custom-rosbags -->
+  <exec_depend>ackermann_msgs</exec_depend>
+  <exec_depend>etsi_its_cam_msgs</exec_depend>
+  <exec_depend>etsi_its_cpm_ts_msgs</exec_depend>
+  <exec_depend>point_cloud_interfaces</exec_depend>
+  <exec_depend>route_planning_msgs</exec_depend>
+  <exec_depend>trajectory_planning_msgs</exec_depend>
+  <exec_depend>vision_msgs</exec_depend>
+  <!-- decompression of point clouds recorded compressed by point_cloud_transport, e.g. by cloudini -->
+  <exec_depend>cloudini_ros</exec_depend>
+  <exec_depend>point_cloud_transport_plugins</exec_depend>
+  <exec_depend>point_cloud_transport_py</exec_depend>
+
   <test_depend>python3-pytest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_cmake_clang_format</test_depend>

@@ -16,6 +16,7 @@ import re
 import shutil
 import tempfile
 import time
+from unittest import mock
 
 import rosbag2_py
 import yaml
@@ -24,10 +25,14 @@ from autonomy_datasets.autonomy_datasets import DATASET_ADAPTERS
 from autonomy_datasets.datasets.rosbag.rosbag import find_existing_rosbags, get_rosbag_root_dir
 from autonomy_datasets_msgs.msg import ObjectListMetaInfo
 from autonomy_datasets_msgs.srv import RequestSamples
+from custom_rosbag_recordings import write_recording
 from dataset_test_base import DatasetNodeTestBase
+from mcap.reader import make_reader
 from perception_msgs.msg import EgoData, ObjectList
 from rclpy.serialization import deserialize_message
 from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import Imu, PointCloud2
+from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 
 # Timeout for a recording run to generate all samples and close its rosbag.
@@ -367,11 +372,14 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         self.assertNotIn("Replaying scene", missing_output, msg="Replay of the other selected scenes started")
 
         # --- Run 6: data of a selected scene that turns out corrupted while replaying fails the request. ---
-        # overwriting data within the rosbag keeps it looking complete, so that it is only noticed while replaying
+        # overwriting data within the rosbag keeps it looking complete, so that it is only noticed while replaying; the
+        # start of its largest chunk, i.e. message, is overwritten, as corrupted bytes within e.g. a JPEG image or a
+        # compressed point cloud are read without an error, and as every sample requires its small '/clock' message
         selected_bag = next(bag for bag in bags if bag.endswith(f"_{selected_scene_id}"))
         mcap_path = next(os.path.join(selected_bag, name) for name in sorted(os.listdir(selected_bag)) if name.endswith(".mcap"))
         with open(mcap_path, "r+b") as mcap_file:
-            mcap_file.seek(os.path.getsize(mcap_path) // 3)
+            largest_chunk = max(make_reader(mcap_file).get_summary().chunk_indexes, key=lambda chunk: chunk.chunk_length)
+            mcap_file.seek(largest_chunk.chunk_start_offset)
             mcap_file.write(b"\x5a" * 1_000)
         corrupted_log = self._temp_log()
         corrupted_proc = self._launch(
@@ -428,3 +436,42 @@ class TestNuscenesRosbagRoundtrip(RosbagRoundtripTestBase):
         "/object_list/camera_01": ObjectList,
         "/object_list/camera_01/meta_info": ObjectListMetaInfo,
     }
+
+
+# a dataset generated from a synthetic recording, which the test writes itself, so that the
+# round-trip of datasets generated from custom rosbags is tested without a mounted dataset
+CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG = """\
+/**/*:
+  ros__parameters:
+    dataset: custom_rosbags
+    dataset_split: test_drive
+    custom_rosbags_sample_period_seconds: 0.1
+    custom_rosbags_rosbag_duration_seconds: 1.0
+    custom_rosbags_topic_remappings: ["/localization/ego_data:=ego_data"]
+"""
+
+
+class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
+    """Record-then-replay round-trip test for a dataset generated from a custom rosbag."""
+
+    __test__ = True
+    DATASET = "custom_rosbags"
+    ROUNDTRIP_CONFIG = CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG
+    # recorded topics of any message type are published with their recorded names, unless remapped
+    ROUNDTRIP_TOPICS = {
+        "/clock": Clock,
+        "/tf": TFMessage,
+        "/tf_static": TFMessage,
+        "/robot_description": String,
+        "/ego_data": EgoData,
+        "/sensors/imu": Imu,
+        "/sensors/lidar": PointCloud2,
+    }
+
+    def setUp(self):
+        """Provide a datasets directory holding a synthetic recording instead of a mounted dataset."""
+        datasets_path = tempfile.mkdtemp(prefix="custom_rosbags_datasets_")
+        self.addCleanup(shutil.rmtree, datasets_path, ignore_errors=True)
+        write_recording(os.path.join(datasets_path, self.DATASET, "test_drive", "recording"))
+        with mock.patch.dict(os.environ, {"DATASETS_PATH": datasets_path}):
+            super().setUp()

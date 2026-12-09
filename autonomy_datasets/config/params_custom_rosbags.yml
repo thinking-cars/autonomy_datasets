@@ -1,0 +1,18 @@
+
+/**/*:
+  ros__parameters:
+
+    dataset: custom_rosbags
+    # all, or the subdirectory of the dataset directory holding the rosbags to convert, e.g. a test drive
+    dataset_split: all
+    custom_rosbags_sample_period_seconds: 0.1  # messages received within a period are published as one sample
+    custom_rosbags_rosbag_duration_seconds: 20.0  # 0.0 converts each rosbag into a single scene
+    custom_rosbags_use_recorded_clock: true  # time the samples by a recorded '/clock' topic, e.g. in simulation
+    # topics to publish recorded topics on, e.g. on the topics of the datasets' naming scheme:
+    # ["/localization/ego_state_estimation/ego_data:=ego_data", "/perception/object_list:=object_list/detected"]
+    custom_rosbags_topic_remappings: []
+
+    # topics to publish, as patterns of the topic names (after remapping); '*' matches any characters including '/',
+    # and a pattern also matches the topics below the namespace it names, e.g. 'drivers/*' or 'localization'
+    include_topics: ["*"]
+    exclude_topics: []

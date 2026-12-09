@@ -13,15 +13,17 @@ import os
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import rosbag2_py
 import rosbag2_py._storage as rosbag2_storage
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import TransformStamped
 from perception_msgs.msg import EgoData
+from point_cloud_transport_py import PointCloudCodec
 from rcl_interfaces.msg import Log
 from rclpy.serialization import serialize_message
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import Imu, PointCloud2
+from sensor_msgs.msg import Imu, PointCloud2, PointField
 from std_msgs.msg import Header, String
 from tf2_msgs.msg import TFMessage
 
@@ -101,6 +103,34 @@ def _message(topic: str, timestamp_ns: int) -> Any:
         return Log(stamp=stamp(timestamp_ns), msg="recorded log")
     # a message of a type that is not installed, which is never deserialized
     return b"\x00\x01\x00\x00" + timestamp_ns.to_bytes(8, "little")
+
+
+def point_cloud(timestamp_ns: int, frame_id: str = "lidar", num_points: int = 64) -> PointCloud2:
+    """Returns a point cloud of x, y, z and intensity, stamped with its receive time and varying with it."""
+    offset = (timestamp_ns // 1_000_000) % 1000 / 10
+    points = np.linspace(-50.0, 50.0, num_points * 4, dtype=np.float32) + np.float32(offset)
+    fields = [PointField(name=name, offset=4 * index, datatype=PointField.FLOAT32, count=1) for index, name in enumerate("xyzi")]
+    return PointCloud2(
+        header=Header(frame_id=frame_id, stamp=stamp(timestamp_ns)),
+        height=1,
+        width=num_points,
+        fields=fields,
+        point_step=16,
+        row_step=16 * num_points,
+        data=points.tobytes(),
+        is_dense=True,
+    )
+
+
+_POINT_CLOUD_CODEC = None
+
+
+def compress_point_cloud(cloud: PointCloud2, transport: str) -> bytes:
+    """Returns a point cloud compressed by a transport of point_cloud_transport, e.g. 'cloudini', serialized as recorded."""
+    global _POINT_CLOUD_CODEC
+    if _POINT_CLOUD_CODEC is None:
+        _POINT_CLOUD_CODEC = PointCloudCodec()
+    return _POINT_CLOUD_CODEC.encode(transport, serialize_message(cloud))
 
 
 def recorded_messages(with_clock: bool = False) -> List[Tuple[str, Any, int]]:

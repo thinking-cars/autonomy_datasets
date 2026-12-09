@@ -37,7 +37,9 @@ their names: a topic is published if it matches any pattern of `include_topics` 
 not published is not loaded, and the same selection applies when replaying rosbags, also with
 `replay_only:=true`. Datasets generated from custom rosbags publish the recorded topics under their
 recorded names, unless they are remapped with `custom_rosbags_topic_remappings`, and are selected by
-these names, e.g. `exclude_topics: ["drivers/*/image/compressed"]`.
+these names, e.g. `exclude_topics: ["drivers/*/image/compressed"]`. Point clouds recorded compressed
+by point_cloud_transport, e.g. on `/lidar/points/cloudini`, are published decompressed on the topic
+named without the transport, e.g. `/lidar/points`.
 
 ```yaml
 /**/*:

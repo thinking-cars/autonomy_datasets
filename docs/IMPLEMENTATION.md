@@ -12,6 +12,7 @@ This repository supports various automated driving datasets including:
 - [**TUM Traffic**](#tum-traffic-dataset)
 - [**Zenseact Open Dataset**](#zenseact-open-dataset)
 - [**FZI-AURA**](#fzi-aura-dataset)
+- [**Custom Rosbags**](#custom-rosbags) recorded with your own vehicle or in simulation
 - [**Thinking Cars Datasets**](#thinking-cars-dataset) available on request for **commercial use and custom data**
 - [**Contributions**](#adding-a-new-dataset) adding more open datasets are welcome
 
@@ -653,6 +654,61 @@ Run the ROS node to download, convert, and store the data to rosbags while visua
 ```bash
 ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=fzi_aura
 ```
+
+### Custom Rosbags
+
+Arbitrary rosbags, e.g. recorded with a vehicle during a real-world drive or in simulation, are converted into a dataset that is stored and replayed like the other datasets: its samples are written to rosbags of scenes in `$DATASET_DIR/custom_rosbags/bags/<version>`, and replaying them supports the same features, e.g. the `request_samples` service, `replay_only:=true`, `replay_rosbags` or streaming from S3. The recorded topics keep their names and message types, so that any message type installed in the environment is supported, e.g. sensor data of `sensor_msgs`, `perception_msgs/msg/EgoData` or `perception_msgs/msg/ObjectList`. Point clouds recorded compressed are stored decompressed, see below.
+
+| Source | Topic | Type | Description |
+| ----- | ----- | ---- | ----------- |
+| **Clock** | `/clock` | `rosgraph_msgs/msg/Clock` | Timestamp of each sample. A recorded `/clock` is not published, but times the samples, see below. |
+| **Recorded Topics** | as recorded, or as remapped by `custom_rosbags_topic_remappings` | as recorded | All messages received within the period of a sample. |
+| **Compressed Point Clouds** | as recorded without the transport, e.g. `/lidar/points` for `/lidar/points/cloudini`, or as remapped by `custom_rosbags_topic_remappings` | `sensor_msgs/msg/PointCloud2` | Point clouds recorded as `point_cloud_interfaces/msg/CompressedPointCloud2`, decompressed. |
+| **Transformations** | `/tf`, `/tf_static` | `tf2_msgs/msg/TFMessage` | Recorded transforms. The static transforms recorded so far, which are usually published by several broadcasters, are merged into a single `/tf_static` message of every sample. |
+
+Besides the message types of ROS 2 and of `perception_msgs`, the following message types are installed with the node and converted as recorded: `ackermann_msgs/msg/AckermannDriveStamped`, `etsi_its_cam_msgs/msg/CAM`, `etsi_its_cpm_ts_msgs/msg/CollectivePerceptionMessage`, `route_planning_msgs/msg/Route`, `trajectory_planning_msgs/msg/Trajectory` and `vision_msgs/msg/Detection2DArray`, and the messages of these packages. Recorded topics are not converted if their message type is not installed, which is reported with the affected topics; add the packages of these message types to the workspace to convert them. `/rosout` and `/parameter_events` are not converted either, as the node publishes them itself.
+
+**Compressed point clouds:** Point clouds recorded compressed by [point_cloud_transport](https://github.com/ros-perception/point_cloud_transport), e.g. by [Cloudini](https://github.com/facontidavide/cloudini), are decompressed, so that the converted rosbags hold `sensor_msgs/msg/PointCloud2` messages like the other datasets. A point_cloud_transport publisher publishes the point clouds of a topic compressed on a topic named after the transport, e.g. `/lidar/points/cloudini`; the decompressed point clouds are published on the topic of the point clouds, e.g. `/lidar/points`, which is the name `include_topics` and `exclude_topics` select. A compressed topic is remapped by its recorded name, e.g. `/lidar/points/cloudini:=lidar_01`. The point clouds are decompressed by the point_cloud_transport plugin of their transport, the last part of their topic name; the plugins of `cloudini`, `draco`, `zlib` and `zstd` are installed with the node. Point clouds of other transports are not converted, which is reported. Decompressing restores the point clouds as they were compressed: a lossy transport, e.g. Cloudini quantizing the coordinates to 1 mm, keeps its loss. If a rosbag records the point clouds of a topic both uncompressed and compressed, only the uncompressed ones are converted, unless the compressed topic is remapped. Point clouds that cannot be decompressed, e.g. as their data is corrupt, are skipped, which is reported per topic.
+
+**Samples:** The messages received within `custom_rosbags_sample_period_seconds` (default 0.1 s, i.e. 10 Hz) are published as one sample, which is timestamped at the end of its period, so that no message of a sample is newer than its `/clock`. A topic recorded faster than the sample period carries several messages in a sample, which are published in the order they were received, so that no message is dropped; subscribers should use a queue depth holding the messages of a sample. The messages are written to the rosbag at the timestamp of their sample, while their header stamps are kept.
+
+**Scenes:** Each rosbag is split into scenes of `custom_rosbags_rosbag_duration_seconds` (default 20 s), or converted into a single scene with `0.0`. A scene is named `<rosbag>-<number>`, where `<rosbag>` is the path of the rosbag relative to the split directory, with `/` replaced by `_`. Topics recorded from latched publishers, i.e. with `transient_local` durability such as `/robot_description`, are published once at the start of a recording. So that each scene can be replayed on its own, their latest message is repeated in the first sample of every scene.
+
+**Simulation:** If a rosbag records a `/clock` topic, e.g. in simulation, its samples are timed by the recorded clock instead of by the receive timestamps of the messages, which are wall-clock times unless the rosbag was recorded with `--use-sim-time`. Messages recorded before the first clock message are skipped, except for latched topics. Set `custom_rosbags_use_recorded_clock: false` to time the samples by the receive timestamps instead.
+
+**Incomplete recordings:** A storage file without `metadata.yaml`, e.g. of a recording that was interrupted, is converted on its own. A truncated rosbag, e.g. one copied incompletely, is converted up to where it can be read, which is reported with the number of messages missing.
+
+#### Usage
+
+Place the rosbags in a subdirectory of the dataset directory, the split, e.g. per test drive or simulation campaign:
+
+```bash
+$DATASET_DIR/
+    custom_rosbags/
+        test_drive/                         # split
+            rosbag2_2026_11_23-14_14_25/    # rosbag as recorded by 'ros2 bag record'
+                metadata.yaml
+                rosbag2_2026_11_23-14_14_25_0.mcap
+            interrupted_recording.mcap      # storage file without metadata.yaml
+        simulation/                         # another split
+            ...
+        bags/                               # converted rosbags, written by the node
+```
+
+Select the rosbags to convert using `dataset_split` in `params_custom_rosbags.yml`: `all` converts all rosbags of the dataset directory, any other value the rosbags of the subdirectory it names. Select the published topics by their published names with `include_topics` and `exclude_topics`, and publish recorded topics on the topics of the other datasets' naming scheme with `custom_rosbags_topic_remappings`, e.g. to evaluate them alike:
+
+```yaml
+custom_rosbags_topic_remappings: ["/localization/ego_state_estimation/ego_data:=ego_data", "/perception/object_list:=object_list/detected"]
+exclude_topics: ["diagnostics*", "*/debug/*"]
+```
+
+Run the ROS node to convert and store the rosbags while visualizing them in Rviz. As the topics of custom rosbags are not known in advance, the default Rviz configuration only shows the transformations; pass your own configuration with `rviz_config`.
+
+```bash
+ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=custom_rosbags
+```
+
+Replaying the converted rosbags also requires the message types of their topics to be installed; stored topics of other message types are not replayed, which is reported.
 
 ### Thinking Cars Dataset
 

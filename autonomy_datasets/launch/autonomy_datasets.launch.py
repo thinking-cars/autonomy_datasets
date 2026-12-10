@@ -30,6 +30,7 @@ def generate_launch_description():
             default_value="fzi_aura",
             description="dataset name",
             choices=[
+                "custom_rosbags",
                 "driving",
                 "fzi_aura",
                 "nuscenes",

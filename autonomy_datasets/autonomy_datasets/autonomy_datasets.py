@@ -11,9 +11,7 @@ from typing import Any, cast, Optional, Union
 import rclpy
 import rclpy.exceptions
 from ament_index_python import get_package_share_directory
-from autonomy_datasets_msgs.msg import ObjectListMetaInfo
 from autonomy_datasets_msgs.srv import RequestSamples
-from perception_msgs.msg import EgoData, ObjectList
 from rcl_interfaces.msg import FloatingPointRange, IntegerRange, ParameterDescriptor, SetParametersResult
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -21,12 +19,10 @@ from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, Duration, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import serialize_message
-from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import CameraInfo, Image, PointCloud2
-from tf2_msgs.msg import TFMessage
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
-from .datasets.dataset import DatasetAdapter
+from .datasets.custom_rosbags.custom_rosbags import CustomRosbagsAdapter
+from .datasets.dataset import DatasetAdapter, sample_messages
 from .datasets.driving.driving import (
     DrivIngAdapter,
 )
@@ -54,7 +50,7 @@ from .datasets.rosbag.s3 import join_s3_uri, S3Storage, split_s3_uri
 from .datasets.topic_filter import TopicFilter
 from .datasets.truckscenes.truckscenes import TruckScenesAdapter
 from .datasets.tum_traffic.tum_traffic import TumTrafficAdapter
-from .datasets.utils import DatasetLogger
+from .datasets.utils import DatasetLogger, message_class
 from .datasets.waymo_open_dataset.waymo_open_dataset import WaymoOpenDatasetAdapter
 from .datasets.zenseact_open_dataset.zenseact_open_dataset import ZenseactOpenDatasetAdapter
 from .playback_control import format_sample_ids, PlaybackController
@@ -73,6 +69,7 @@ DATASET_ADAPTERS = {
     "tum_traffic": TumTrafficAdapter,
     "zenseact_open_dataset": ZenseactOpenDatasetAdapter,
     "fzi_aura": FziAuraAdapter,
+    "custom_rosbags": CustomRosbagsAdapter,
 }
 
 # Parameters that do not change the generated samples, which are therefore not stored with the
@@ -104,11 +101,47 @@ PARAMETERS_NOT_CHANGING_SAMPLES = frozenset(
 )
 
 
+def message_type_of_topic(topic: str) -> str:
+    """Returns the message type of a topic named by the naming scheme of the datasets.
+
+    Args:
+        topic: Name of the topic, e.g. 'camera_01/image_raw'.
+
+    Returns:
+        Message type of the topic, e.g. 'sensor_msgs/msg/Image'.
+
+    Raises:
+        ValueError: If the topic's name does not follow the naming scheme.
+    """
+    if topic == "/clock":
+        return "rosgraph_msgs/msg/Clock"
+    if topic == "ego_data":
+        return "perception_msgs/msg/EgoData"
+    if topic in ("/tf_static", "/tf"):
+        return "tf2_msgs/msg/TFMessage"
+    # checked before "object_list", as meta info topics are nested below them
+    if is_meta_info_topic(topic):
+        return "autonomy_datasets_msgs/msg/ObjectListMetaInfo"
+    if "object_list" in topic:
+        return "perception_msgs/msg/ObjectList"
+    if "image_raw" in topic:
+        return "sensor_msgs/msg/Image"
+    if "camera_info" in topic:
+        return "sensor_msgs/msg/CameraInfo"
+    if "lidar" in topic or "radar" in topic:
+        return "sensor_msgs/msg/PointCloud2"
+    raise ValueError(
+        f"Topic '{topic}' does not match expected patterns for object lists, camera data, or point clouds, "
+        "and its dataset adapter declares no message type for it"
+    )
+
+
 class AutonomyDatasets(Node):
     """ROS node for publishing autonomy datasets to ROS topics and optionally writing to rosbag files.
 
     Supports multiple dataset formats including Waymo Open Dataset, nuScenes, DrivIng, NVIDIA PhysicalAI AV Dataset,
-    and rosbag replay. Publishing of samples is controlled by other nodes via the 'request_samples' service.
+    datasets generated from custom rosbags, and rosbag replay. Publishing of samples is controlled by other nodes via
+    the 'request_samples' service.
     """
 
     def __init__(self):
@@ -546,6 +579,39 @@ class AutonomyDatasets(Node):
                 param_type=rclpy.Parameter.Type.STRING,
                 description="Overpass API endpoint the OpenStreetMap roads of the FZI-AURA Lanelet2 maps are fetched from",
                 default="https://overpass-api.de/api/interpreter",
+            )
+        elif self.dataset == "custom_rosbags":
+            self.custom_rosbags_sample_period_seconds = self.declare_and_load_parameter(
+                name="custom_rosbags_sample_period_seconds",
+                param_type=rclpy.Parameter.Type.DOUBLE,
+                description="period of the samples of the custom rosbags in seconds; the messages received within "
+                "a period are published as one sample, timestamped at the end of the period",
+                default=0.1,
+                from_value=0.001,
+                to_value=60.0,
+            )
+            self.custom_rosbags_rosbag_duration_seconds = self.declare_and_load_parameter(
+                name="custom_rosbags_rosbag_duration_seconds",
+                param_type=rclpy.Parameter.Type.DOUBLE,
+                description="duration of each rosbag scene a custom rosbag is split into in seconds; "
+                "0.0 converts each custom rosbag into a single scene",
+                default=20.0,
+                from_value=0.0,
+                to_value=3600.0,
+            )
+            self.custom_rosbags_use_recorded_clock = self.declare_and_load_parameter(
+                name="custom_rosbags_use_recorded_clock",
+                param_type=rclpy.Parameter.Type.BOOL,
+                description="whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. "
+                "in simulation, by the recorded clock instead of by the receive timestamps of the messages",
+                default=True,
+            )
+            self.custom_rosbags_topic_remappings = self.declare_and_load_parameter(
+                name="custom_rosbags_topic_remappings",
+                param_type=rclpy.Parameter.Type.STRING_ARRAY,
+                description="remappings of recorded topics of the custom rosbags to the topics they are published on, "
+                "e.g. '/localization/ego_data:=ego_data'",
+                default=[],
             )
         else:
             pass
@@ -1059,6 +1125,18 @@ class AutonomyDatasets(Node):
                 lanelet2_lane_width=self.fzi_aura_lanelet2_lane_width,
                 overpass_url=self.fzi_aura_overpass_url,
             )
+        elif self.dataset == "custom_rosbags":
+            return CustomRosbagsAdapter(
+                data_publishers=self.data_publishers,
+                topic_filter=self.topic_filter,
+                dataset_root_dir=self.dataset_path,
+                split=self.dataset_split,
+                sample_period_seconds=self.custom_rosbags_sample_period_seconds,
+                rosbag_duration_seconds=self.custom_rosbags_rosbag_duration_seconds,
+                use_recorded_clock=self.custom_rosbags_use_recorded_clock,
+                topic_remappings=self.custom_rosbags_topic_remappings,
+                stored_scene_ids=stored_scene_ids,
+            )
         else:
             self.get_logger().fatal(f"Unsupported dataset: {self.dataset}")
             raise SystemExit(1)
@@ -1177,39 +1255,12 @@ class AutonomyDatasets(Node):
             # create ros publishers for all topic keys in self.data_publishers
             for topic, publisher in self.data_publishers.items():
                 if publisher is None:
-                    if topic == "/clock":
-                        msg_type = Clock
-                        msg_type_str = "rosgraph_msgs/msg/Clock"
-                    elif topic == "ego_data":
-                        msg_type = EgoData
-                        msg_type_str = "perception_msgs/msg/EgoData"
-                    elif topic == "/tf_static":
-                        msg_type = TFMessage
-                        msg_type_str = "tf2_msgs/msg/TFMessage"
-                    elif topic == "/tf":
-                        msg_type = TFMessage
-                        msg_type_str = "tf2_msgs/msg/TFMessage"
-                    elif is_meta_info_topic(topic):
-                        # checked before "object_list", as meta info topics are nested below them
-                        msg_type = ObjectListMetaInfo
-                        msg_type_str = "autonomy_datasets_msgs/msg/ObjectListMetaInfo"
-                    elif "object_list" in topic:
-                        msg_type = ObjectList
-                        msg_type_str = "perception_msgs/msg/ObjectList"
-                    elif "image_raw" in topic:
-                        msg_type = Image
-                        msg_type_str = "sensor_msgs/msg/Image"
-                    elif "camera_info" in topic:
-                        msg_type = CameraInfo
-                        msg_type_str = "sensor_msgs/msg/CameraInfo"
-                    elif "lidar" in topic or "radar" in topic:
-                        msg_type = PointCloud2
-                        msg_type_str = "sensor_msgs/msg/PointCloud2"
-                    else:
-                        raise ValueError(
-                            f"Topic '{topic}' does not match expected patterns for object lists, camera data, or point clouds; "
-                            "defaulting to PointCloud2 message type"
-                        )
+                    # the type of a topic is declared by the adapter, e.g. of a topic converted from a
+                    # recorded rosbag, or else derived from the topic's name
+                    msg_type_str = dataset_handler.topic_types.get(topic) or message_type_of_topic(topic)
+                    msg_type = message_class(msg_type_str)
+                    if msg_type is None:
+                        raise RuntimeError(f"Message type '{msg_type_str}' of topic '{topic}' is not installed")
 
                     # create topic in rosbag
                     self.rosbag_topics[topic] = msg_type_str
@@ -1302,22 +1353,20 @@ class AutonomyDatasets(Node):
                                 write_rosbag_map(bag_uri, map_contents, map_origin_lat, map_origin_lon)
                                 self.get_logger().info(f"Stored map of scene alongside rosbag '{self.rosbag_uri}'")
 
-                    # publish sample data
+                    # publish sample data; a sample may hold several messages of a topic, which are
+                    # published and written in their order
                     for topic, publisher in self.data_publishers.items():
                         assert publisher is not None
-                        if topic not in sample:
-                            continue
-                        msg = sample[topic]
-                        if self.publish_samples and publish_sample:
-                            publisher.publish(msg)
-                        if write_rosbag_this_pass:
-                            assert self.rosbag_writer is not None
-                            timestamp_ns = sample["/clock"].clock.sec * 1_000_000_000 + sample["/clock"].clock.nanosec
-                            self.rosbag_writer.write(
-                                topic,
-                                cast(Any, serialize_message(msg)),
-                                timestamp_ns,
-                            )
+                        for msg in sample_messages(sample, topic):
+                            if self.publish_samples and publish_sample:
+                                publisher.publish(msg)
+                            if write_rosbag_this_pass:
+                                assert self.rosbag_writer is not None
+                                self.rosbag_writer.write(
+                                    topic,
+                                    cast(Any, serialize_message(msg)),
+                                    current_clock_ns,
+                                )
 
                     if self.wait_for_ack and self.publish_samples and publish_sample:
                         self.get_logger().debug("Waiting for all subscribers to acknowledge receipt of message...")

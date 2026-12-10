@@ -1,10 +1,14 @@
 # Copyright Thinking Cars GmbH
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import lru_cache
+from typing import Optional
+
 from builtin_interfaces.msg import Time
 from rclpy.impl.rcutils_logger import RcutilsLogger
 from rclpy.logging import get_logger
 from rosgraph_msgs.msg import Clock
+from rosidl_runtime_py.utilities import get_message
 
 
 class DatasetLogger:
@@ -33,6 +37,23 @@ class DatasetLogger:
         if name not in self._loggers:
             self._loggers[name] = get_logger(name)
         return getattr(self._loggers[name], attribute)
+
+
+@lru_cache(maxsize=None)
+def message_class(message_type: str) -> Optional[type]:
+    """Returns the Python class of a ROS message type, e.g. of 'sensor_msgs/msg/Image'.
+
+    Args:
+        message_type: Name of the message type as stored in rosbags, i.e. '<package>/msg/<type>'.
+
+    Returns:
+        The class of the message type, or None if its package is not installed, e.g. the package of
+        a custom message type recorded in a rosbag.
+    """
+    try:
+        return get_message(message_type)
+    except (AttributeError, ImportError, ValueError):
+        return None
 
 
 def timestamp_micros_to_clock(timestamp_micros: int) -> Clock:

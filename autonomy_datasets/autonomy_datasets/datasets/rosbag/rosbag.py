@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 import rosbag2_py
 import rosbag2_py._storage as rosbag2_storage
 import yaml
+from autonomy_datasets.datasets.dataset import add_sample_message
 from autonomy_datasets.datasets.rosbag.s3 import (
     download_rosbag_infos,
     is_s3_uri,
@@ -19,26 +20,10 @@ from autonomy_datasets.datasets.rosbag.s3 import (
     S3McapReader,
     S3Storage,
 )
-from autonomy_datasets.datasets.utils import DatasetLogger
-from autonomy_datasets_msgs.msg import ObjectListMetaInfo
-from perception_msgs.msg import EgoData, ObjectList
+from autonomy_datasets.datasets.utils import DatasetLogger, message_class
 from rclpy.serialization import deserialize_message
-from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import CameraInfo, Image, PointCloud2
-from tf2_msgs.msg import TFMessage
 
 LOGGER = DatasetLogger("rosbag")
-
-MSG_TYPE_MAP = {
-    "rosgraph_msgs/msg/Clock": Clock,
-    "tf2_msgs/msg/TFMessage": TFMessage,
-    "autonomy_datasets_msgs/msg/ObjectListMetaInfo": ObjectListMetaInfo,
-    "perception_msgs/msg/EgoData": EgoData,
-    "perception_msgs/msg/ObjectList": ObjectList,
-    "sensor_msgs/msg/Image": Image,
-    "sensor_msgs/msg/CameraInfo": CameraInfo,
-    "sensor_msgs/msg/PointCloud2": PointCloud2,
-}
 
 # A scene's map is not a topic, so it is stored as files next to the rosbag data: the map itself
 # as a standalone OSM file and its origin as a small YAML file inside the rosbag directory. That
@@ -121,8 +106,13 @@ class RosbagReplayAdapter:
         # number of rosbags found, and the reason each skipped one is not replayed for
         self.found_rosbag_count = len(rosbag_paths)
         self.skipped_rosbags: dict[str, str] = {}
+        # message type of each stored topic, from which the publishers of the topics are created,
+        # as the topics of rosbags converted from arbitrary rosbags have no type-specific names
+        self.topic_types: dict[str, str] = {}
         # stored topics that are not replayed, as the filter rejects them
         filtered_topics: set[str] = set()
+        # stored topics that are not replayed, as their message type is not installed, with their type
+        unsupported_topics: dict[str, str] = {}
         for bag_path, info, error in self._read_rosbag_infos(rosbag_paths):
             if info is None:
                 LOGGER.warn(
@@ -141,10 +131,14 @@ class RosbagReplayAdapter:
             bag_topics = set(info.topic_types)
             if request_stored_topics:
                 for topic in bag_topics:
-                    if topic_filter is None or topic_filter(topic):
-                        self.data_publishers.setdefault(topic, None)
-                    elif topic not in self.data_publishers:
+                    if topic in self.data_publishers:
+                        continue
+                    if topic_filter is not None and not topic_filter(topic):
                         filtered_topics.add(topic)
+                    elif message_class(info.topic_types[topic]) is None:
+                        unsupported_topics[topic] = info.topic_types[topic]
+                    else:
+                        self.data_publishers[topic] = None
             else:
                 # Check if rosbag contains all requested topics (keys in self.data_publishers)
                 missing_topics = set(self.data_publishers.keys()) - bag_topics
@@ -155,8 +149,15 @@ class RosbagReplayAdapter:
             self.rosbag_paths.append(bag_path)
             self.scene_ids[bag_path] = info.custom_data[SCENE_ID_METADATA_KEY]
             self.rosbag_infos[bag_path] = info
+            for topic, topic_type in info.topic_types.items():
+                self.topic_types.setdefault(topic, topic_type)
         if filtered_topics:
             LOGGER.info(f"Not replaying stored topics excluded by the topic filter: {', '.join(sorted(filtered_topics))}")
+        if unsupported_topics:
+            LOGGER.warn(
+                "Not replaying stored topics whose message types are not installed: "
+                + ", ".join(f"{topic} ({topic_type})" for topic, topic_type in sorted(unsupported_topics.items()))
+            )
         LOGGER.info(f"Replaying {self._rosbag_counts()}")
 
     def _rosbag_counts(self, ended_early_count: int = 0) -> str:
@@ -267,13 +268,14 @@ class RosbagReplayAdapter:
                             i += 1
                             yield i, complete_sample
 
-                    msg_type = MSG_TYPE_MAP.get(info.topic_types[topic])
+                    msg_type = message_class(info.topic_types[topic])
                     if msg_type is None:
                         LOGGER.warn(f"Topic '{topic}' of rosbag '{bag_path}' has unsupported type '{info.topic_types[topic]}'")
                         continue
 
-                    # store sample data for current timestamp
-                    sample[topic] = deserialize_message(data, msg_type)
+                    # store sample data for current timestamp; a sample may hold several messages of
+                    # a topic, e.g. of a rosbag converted from a recording of a fast sensor
+                    add_sample_message(sample, topic, deserialize_message(data, msg_type))
                     last_timestamp = timestamp
                 # the MCAP storage plugin ends reading at corrupted data without raising an error
                 if read_message_count < message_count:

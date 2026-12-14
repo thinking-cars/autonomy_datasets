@@ -594,24 +594,42 @@ class AutonomyDatasets(Node):
                 default="https://overpass-api.de/api/interpreter",
             )
         elif self.dataset == "custom_rosbags":
-            for name, default, description in (
-                ("time_basis", "received", "sampling time basis; only 'received' is implemented"),
-                ("sample_trigger", "period", "'period' or 'reference_topic'"),
-                ("reference_topic", "", "published topic whose messages trigger samples"),
-                ("topic_policies", "", "YAML mapping of default and per-topic mode, n and max_age"),
-            ):
-                setattr(
-                    self,
-                    f"custom_rosbags_{name}",
-                    self.declare_and_load_parameter(
-                        name=f"custom_rosbags_{name}",
-                        param_type=rclpy.Parameter.Type.STRING,
-                        description=description,
-                        default=default,
-                        read_only=True,
-                        add_to_auto_reconfigurable_params=False,
-                    ),
-                )
+            self.custom_rosbags_time_basis = self.declare_and_load_parameter(
+                name="custom_rosbags_time_basis",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="time basis of the sample boundaries and message ages; only 'received', the receive "
+                "timestamps of the messages, is implemented, as header time requires reordering",
+                default="received",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
+            self.custom_rosbags_sample_trigger = self.declare_and_load_parameter(
+                name="custom_rosbags_sample_trigger",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="'period' for samples at fixed boundaries, 'reference_topic' for one sample per received "
+                "message of custom_rosbags_reference_topic",
+                default="period",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
+            self.custom_rosbags_reference_topic = self.declare_and_load_parameter(
+                name="custom_rosbags_reference_topic",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="published name, after remapping, of the topic whose messages trigger the samples; "
+                "required by the sample trigger 'reference_topic'",
+                default="",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
+            self.custom_rosbags_topic_policies = self.declare_and_load_parameter(
+                name="custom_rosbags_topic_policies",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="YAML mapping of 'default' and per-topic rules selecting the messages of a sample, with "
+                "'mode' ('all', 'latest' or 'last_n'), positive 'n' and optional nonnegative 'max_age' in seconds",
+                default="",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
             self.custom_rosbags_sample_period_seconds = self.declare_and_load_parameter(
                 name="custom_rosbags_sample_period_seconds",
                 param_type=rclpy.Parameter.Type.DOUBLE,

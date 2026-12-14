@@ -12,16 +12,20 @@ import os
 import shutil
 import tempfile
 import unittest
+from typing import Optional
 
 from autonomy_datasets.datasets.rosbag.rosbag import (
     create_rosbag_writer,
     find_existing_rosbags,
     get_rosbag_root_dir,
     list_rosbag_versions,
+    read_rosbag_map,
     RosbagReplayAdapter,
     write_rosbag_map,
 )
-from autonomy_datasets.datasets.rosbag.s3 import join_s3_uri, S3McapReader, S3Storage, split_s3_uri
+from autonomy_datasets.datasets.rosbag.s3 import is_transport_error, join_s3_uri, S3McapReader, S3Storage, split_s3_uri
+from botocore import exceptions as botocore_exceptions
+from mcap.exceptions import McapError
 from mcap.reader import make_reader
 from rclpy.serialization import serialize_message
 from rosgraph_msgs.msg import Clock
@@ -56,6 +60,19 @@ class ClientError(Exception):
         self.response = {"Error": {"Code": code}}
 
 
+class FailingBody(io.BytesIO):
+    """Body of a response whose download fails with an error, e.g. as the connection breaks off."""
+
+    def __init__(self, error: Exception):
+        """Create a body whose reading raises error."""
+        super().__init__()
+        self.error = error
+
+    def read(self, *args):
+        """Fail like the download of the body does."""
+        raise self.error
+
+
 class FakeS3Client:
     """S3 client serving the objects of a bucket from a local directory.
 
@@ -69,6 +86,12 @@ class FakeS3Client:
         self.root_dir = root_dir
         #: Number of bytes served by each request for object data
         self.served_bytes: list[int] = []
+        #: Error every request for object data fails with once it is set, e.g. a broken connection
+        self.error: Optional[Exception] = None
+        #: Errors the downloads of the next responses fail with, one per response; None lets one succeed
+        self.download_errors: list[Optional[Exception]] = []
+        #: Number of requests for object data
+        self.request_count = 0
 
     def _path(self, bucket: str, key: str) -> str:
         return os.path.join(self.root_dir, bucket, key)
@@ -104,6 +127,12 @@ class FakeS3Client:
 
     def get_object(self, Bucket, Key, Range=None):
         """Return the data of an object, or of the byte range of it given by Range."""
+        self.request_count += 1
+        if self.error is not None:
+            raise self.error
+        download_error = self.download_errors.pop(0) if self.download_errors else None
+        if download_error is not None:
+            return {"Body": FailingBody(download_error)}
         path = self._path(Bucket, Key)
         if not os.path.isfile(path):
             raise ClientError("NoSuchKey")
@@ -259,6 +288,150 @@ class TestRosbagS3Streaming(RosbagS3TestBase):
         self.upload()
         s3_bags = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)
         self.assertEqual(self.replay(s3_bags, NON_SENSOR_TOPICS), self.replay([bag_path], NON_SENSOR_TOPICS))
+
+
+def transport_errors() -> dict[str, Exception]:
+    """Return errors of botocore for a connection to the S3 server that fails, by their name.
+
+    Some of them are OSErrors, like the errors of reading a corrupted local file.
+    """
+    endpoint_url = "https://minio.example.com:9000"
+    return {
+        "connection refused": botocore_exceptions.EndpointConnectionError(endpoint_url=endpoint_url),
+        "read timeout": botocore_exceptions.ReadTimeoutError(endpoint_url=endpoint_url),
+        "connection broken off": botocore_exceptions.ResponseStreamingError(error="Connection broken"),
+        "incomplete download": botocore_exceptions.IncompleteReadError(actual_bytes=10, expected_bytes=20),
+        "server error": botocore_exceptions.ClientError({"Error": {"Code": "SlowDown"}}, "GetObject"),
+        "access denied": botocore_exceptions.ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"),
+        "socket error": ConnectionResetError("Connection reset by peer"),
+    }
+
+
+class TestTransportErrors(RosbagS3TestBase):
+    """A failing connection to S3 stops the replay instead of being taken for corrupted rosbags, which are skipped."""
+
+    def test_tells_transport_errors_from_corrupted_data(self):
+        """Errors of the connection are transport errors, errors of the data read are not."""
+        for name, error in transport_errors().items():
+            with self.subTest(name):
+                self.assertTrue(is_transport_error(error))
+        for error in (
+            ValueError("chunk index does not point to a chunk"),
+            McapError("invalid magic"),
+            RuntimeError("Failed to decompress chunk"),
+            FileNotFoundError("'s3://bucket/key' does not exist"),
+            botocore_exceptions.ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject"),
+        ):
+            with self.subTest(repr(error)):
+                self.assertFalse(is_transport_error(error))
+
+    def test_failing_connection_while_streaming_stops_the_replay(self):
+        """The rosbag being streamed and the remaining ones are not skipped, which would end the replay as complete."""
+        self.write_rosbag(1)
+        self.write_rosbag(2)
+        self.upload()
+        s3_bags = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)
+        for name, error in transport_errors().items():
+            with self.subTest(name):
+                self.client.error = None
+                # without the map, whose reading would otherwise raise the error before the rosbag is streamed
+                adapter = RosbagReplayAdapter(s3_bags, dict.fromkeys(TOPICS), storage=self.storage, restore_map=False)
+                samples = adapter.generate_samples()
+                _, first_sample = next(samples)
+                self.client.error = error
+
+                replayed_scene_ids = [first_sample["scene_id"]]
+                with self.assertRaises(type(error)):
+                    for _, sample in samples:
+                        replayed_scene_ids.append(sample["scene_id"])
+                self.assertNotIn("scene-0002", replayed_scene_ids)
+
+    def test_failing_connection_while_reading_a_map_stops_the_replay(self):
+        """A map that cannot be downloaded is no reason to replay without it, unlike a map that cannot be parsed."""
+        self.write_rosbag(1, with_map=True)
+        self.upload()
+        s3_bag = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)[0]
+        self.assertEqual(read_rosbag_map(s3_bag, self.storage)["map_contents"], "<osm/>")
+
+        for name, error in transport_errors().items():
+            with self.subTest(name):
+                self.client.error = error
+                with self.assertRaises(type(error)):
+                    read_rosbag_map(s3_bag, self.storage)
+
+    def test_corrupted_data_is_still_skipped(self):
+        """A rosbag in S3 whose data turns out corrupted while streaming is cut short, and the next one is replayed."""
+        self.write_rosbag(1)
+        self.write_rosbag(2)
+        self.upload()
+        s3_bags = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)
+        # the chunk of a message halfway through the first rosbag no longer starts with the opcode of a chunk
+        bucket, key = split_s3_uri(s3_bags[0])
+        mcap_path = os.path.join(self.client.root_dir, bucket, key, f"{key.rsplit('/', 1)[-1]}_0.mcap")
+        with open(mcap_path, "rb") as mcap_file:
+            chunk_indexes = sorted(make_reader(mcap_file).get_summary().chunk_indexes, key=lambda chunk: chunk.message_start_time)
+        with open(mcap_path, "r+b") as mcap_file:
+            mcap_file.seek(chunk_indexes[len(chunk_indexes) // 2].chunk_start_offset)
+            mcap_file.write(b"\x00")
+
+        samples = self.replay(s3_bags, set(TOPICS), restore_map=False)
+        scene_ids = [sample["scene_id"] for sample in samples]
+        self.assertLess(scene_ids.count("scene-0001"), NUM_SAMPLES)
+        self.assertEqual(scene_ids.count("scene-0002"), NUM_SAMPLES)
+
+
+class TestDownloadRetries(RosbagS3TestBase):
+    """A download that fails, e.g. as the connection breaks off, is retried, as the S3 client only retries requests."""
+
+    def setUp(self):
+        """Retry without waiting, and store a rosbag in S3."""
+        super().setUp()
+        from autonomy_datasets.datasets.rosbag import s3
+
+        original_delay_s = s3.DOWNLOAD_RETRY_DELAY_S
+        s3.DOWNLOAD_RETRY_DELAY_S = 0.0
+        self.addCleanup(setattr, s3, "DOWNLOAD_RETRY_DELAY_S", original_delay_s)
+        self.attempts = s3.DOWNLOAD_ATTEMPTS
+        self.bag_path = self.write_rosbag(1, with_map=True)
+        self.upload()
+        self.s3_bags = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)
+        self.metadata_uri = join_s3_uri(self.s3_bags[0], "metadata.yaml")
+
+    def test_replay_survives_failing_downloads(self):
+        """Downloads failing fewer times than attempted are retried, so that the replay is complete."""
+        adapter = RosbagReplayAdapter(self.s3_bags, dict.fromkeys(TOPICS), storage=self.storage)
+        # the first download of the map's metadata and contents, the summary of the MCAP file and its
+        # chunks each fail once, and the download of the map's metadata fails on all but the last attempt
+        errors = iter(transport_errors().values())
+        self.client.download_errors = [next(errors) for _ in range(self.attempts - 1)] + [None]
+        for _ in range(3):
+            self.client.download_errors += [next(errors), None]
+        s3_samples = [sample for _, sample in adapter.generate_samples()]
+        self.assertEqual(self.client.download_errors, [])
+        self.assertEqual(s3_samples, self.replay([self.bag_path], set(TOPICS)))
+        self.assertEqual(s3_samples[0]["map_contents"], "<osm/>")
+
+    def test_download_failing_on_every_attempt_raises(self):
+        """A download that fails on every attempt raises the error of the last one."""
+        errors = list(transport_errors().values())[: self.attempts]
+        self.client.download_errors = list(errors)
+        with self.assertRaises(type(errors[-1])):
+            self.storage.read(self.metadata_uri)
+        self.assertEqual(self.client.request_count, self.attempts)
+
+    def test_failing_requests_are_not_retried_again(self):
+        """Requests that fail are retried by the S3 client already, and downloads failing otherwise are not retried."""
+        self.client.error = transport_errors()["connection refused"]
+        with self.assertRaises(type(self.client.error)):
+            self.storage.read(self.metadata_uri)
+        self.assertEqual(self.client.request_count, 1)
+
+        self.client.error = None
+        self.client.request_count = 0
+        self.client.download_errors = [ValueError("not an error of the connection")]
+        with self.assertRaises(ValueError):
+            self.storage.read(self.metadata_uri)
+        self.assertEqual(self.client.request_count, 1)
 
 
 class TestRosbagMaps(RosbagS3TestBase):

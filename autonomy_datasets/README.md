@@ -78,6 +78,11 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes data
   replay_scenes:=fcbccedd61424f1b85dcbf8f897f9754,325cef682f064c55a255f2625c533b75
 ```
 
+Requests to the S3 server that fail, and downloads that break off or time out, are retried a few
+times with increasing delays. A connection that still fails stops the replay and answers a pending
+sample request as failed, rather than skipping the rosbags that cannot be streamed as if they were
+corrupted.
+
 The TLS certificate of the S3 server is verified. For a server whose certificate does not verify,
 e.g. a self-signed one, either trust its certificate authority with the environment variable
 `AWS_CA_BUNDLE`, or turn the verification off with `s3_verify_tls:=false`, which exposes the

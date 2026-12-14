@@ -14,6 +14,7 @@ import yaml
 from autonomy_datasets.datasets.rosbag.s3 import (
     download_rosbag_infos,
     is_s3_uri,
+    is_transport_error,
     join_s3_uri,
     RosbagInfo,
     S3McapReader,
@@ -317,6 +318,13 @@ class RosbagReplayAdapter:
             except IncompleteReplayError:
                 raise
             except Exception as error:
+                if is_transport_error(error):
+                    # the remaining rosbags would fail alike, so that skipping this one would end the
+                    # pass as if it was complete, with the scenes that could not be streamed missing
+                    LOGGER.error(
+                        f"Failed to stream rosbag '{bag_path}' of scene '{scene_id}' from S3 ({error!r}); " "stopping the replay"
+                    )
+                    raise
                 # a rosbag that is corrupted within its data is only noticed while reading it
                 if self.require_complete_replay:
                     raise IncompleteReplayError(f"Failed to read rosbag '{bag_path}' of scene '{scene_id}' ({error})") from error
@@ -422,7 +430,11 @@ def read_rosbag_map(bag_path: str, storage: Optional[S3Storage] = None) -> Dict[
 
     Returns:
         The ``map_contents``, ``map_origin_lat`` and ``map_origin_lon`` sample fields, or an
-        empty dict if the rosbag was recorded without a map.
+        empty dict if the rosbag was recorded without a map or its map cannot be read.
+
+    Raises:
+        Exception: An error of the connection to S3, see :func:`is_transport_error`, as replaying
+            without the map would not be the only consequence of it.
     """
     if is_s3_uri(bag_path):
         assert storage is not None, "S3 rosbags require a storage"
@@ -441,6 +453,9 @@ def read_rosbag_map(bag_path: str, storage: Optional[S3Storage] = None) -> Dict[
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
+        # some errors of the connection to S3 are OSErrors, which are no reason to replay without map
+        if is_transport_error(error):
+            raise
         LOGGER.warn(f"Failed to read map stored with rosbag '{bag_path}' ({error}); replaying without map")
         return {}
 
@@ -452,6 +467,8 @@ def read_rosbag_map(bag_path: str, storage: Optional[S3Storage] = None) -> Dict[
             "map_origin_lon": float(metadata.get("map_origin_lon", 0.0)),
         }
     except (OSError, AttributeError, TypeError, ValueError) as error:
+        if is_transport_error(error):
+            raise
         LOGGER.warn(f"Failed to read map stored with rosbag '{bag_path}' ({error}); replaying without map")
         return {}
 

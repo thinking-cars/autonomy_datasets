@@ -7,7 +7,8 @@ A first run (``write_rosbag:=true``, ``overwrite_rosbag:=true``) records the gen
 to a rosbag; a second run replays them from that rosbag instead of regenerating from the raw
 data. A third run (``replay_only:=true``) replays them without the raw data being available. The
 tests confirm which path each run takes and that the replayed data, including the scene IDs,
-matches what was recorded.
+matches what was recorded. Two further runs (``replay_scenes``) replay the rosbag of a selected
+scene only, and fail rather than replay a subset of the selected scenes if one has no rosbag.
 """
 
 import os
@@ -279,7 +280,7 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         os.makedirs(os.path.join(rosbags_only_datasets_path, self.DATASET))
         os.symlink(get_rosbag_root_dir(self._dataset_path), os.path.join(rosbags_only_datasets_path, self.DATASET, "bags"))
         replay_only_log = self._temp_log()
-        self._launch(
+        replay_only_proc = self._launch(
             log_path=replay_only_log,
             config=config,
             datasets_path=rosbags_only_datasets_path,
@@ -309,6 +310,93 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             recorded_scene_ids,
             msg="Scene IDs published during replay differ from the ones published during the rosbag generation",
         )
+        self._terminate_launch(replay_only_proc)
+
+        # --- Run 4: replay the rosbag of a selected scene only, which is selected by its scene ID. ---
+        selected_scene_id = recorded_scene_ids[-1]
+        selected_log = self._temp_log()
+        selected_proc = self._launch(
+            log_path=selected_log,
+            config=config,
+            datasets_path=rosbags_only_datasets_path,
+            replay_scenes=selected_scene_id,
+            write_rosbag="false",
+            overwrite_rosbag="false",
+            start_paused="true",
+            publish_samples="true",
+            wait_for_ack="false",
+        )
+        # the service of the previous run may still be known; requests are only sent once this run waits for one
+        self.assertTrue(
+            self._wait_for_log(selected_proc, selected_log, "Playback is waiting for a sample request", RECORD_TIMEOUT_S),
+            msg=f"Replay of a selected scene does not wait for a sample request:\n{self._read(selected_log)}",
+        )
+        self.assertTrue(client.wait_for_service(timeout_sec=LOG_FLUSH_TIMEOUT_S))
+        future = client.call_async(RequestSamples.Request(mode=RequestSamples.Request.MODE_ALL_SAMPLES))
+        self._spin_until(future.done, RECORD_TIMEOUT_S)
+        self.assertTrue(future.done(), msg=f"Replay of a selected scene did not publish all samples:\n{self._read(selected_log)}")
+        response = future.result()
+        self.assertTrue(response.success, msg=response.message)
+        self.assertEqual(
+            list(dict.fromkeys(response.published_scene_ids)),
+            [selected_scene_id],
+            msg="Replay of a selected scene published other scenes than the selected one",
+        )
+        self._terminate_launch(selected_proc)
+
+        # --- Run 5: a selected scene without a rosbag fails the replay instead of replaying the others. ---
+        missing_log = self._temp_log()
+        missing_proc = self._launch(
+            log_path=missing_log,
+            config=config,
+            datasets_path=rosbags_only_datasets_path,
+            replay_scenes=f"{selected_scene_id},scene-without-rosbag",
+            write_rosbag="false",
+            overwrite_rosbag="false",
+            start_paused="false",
+            publish_samples="true",
+            wait_for_ack="false",
+        )
+        failed = self._wait_for_log(
+            missing_proc, missing_log, "No rosbag of 1 of the 2 scene(s) of 'replay_scenes'", LOG_FLUSH_TIMEOUT_S
+        )
+        self._terminate_launch(missing_proc)
+        missing_output = self._read(missing_log)
+        self.assertTrue(failed, msg=f"Replay of a selected scene without a rosbag did not fail:\n{missing_output}")
+        self.assertIn("scene-without-rosbag", missing_output)
+        self.assertNotIn("Replaying scene", missing_output, msg="Replay of the other selected scenes started")
+
+        # --- Run 6: data of a selected scene that turns out corrupted while replaying fails the request. ---
+        # overwriting data within the rosbag keeps it looking complete, so that it is only noticed while replaying
+        selected_bag = next(bag for bag in bags if bag.endswith(f"_{selected_scene_id}"))
+        mcap_path = next(os.path.join(selected_bag, name) for name in sorted(os.listdir(selected_bag)) if name.endswith(".mcap"))
+        with open(mcap_path, "r+b") as mcap_file:
+            mcap_file.seek(os.path.getsize(mcap_path) // 3)
+            mcap_file.write(b"\x5a" * 1_000)
+        corrupted_log = self._temp_log()
+        corrupted_proc = self._launch(
+            log_path=corrupted_log,
+            config=config,
+            datasets_path=rosbags_only_datasets_path,
+            replay_scenes=selected_scene_id,
+            write_rosbag="false",
+            overwrite_rosbag="false",
+            start_paused="true",
+            publish_samples="true",
+            wait_for_ack="false",
+        )
+        self.assertTrue(
+            self._wait_for_log(corrupted_proc, corrupted_log, "Playback is waiting for a sample request", RECORD_TIMEOUT_S),
+            msg=f"Replay of a corrupted selected scene does not wait for a sample request:\n{self._read(corrupted_log)}",
+        )
+        self.assertTrue(client.wait_for_service(timeout_sec=LOG_FLUSH_TIMEOUT_S))
+        future = client.call_async(RequestSamples.Request(mode=RequestSamples.Request.MODE_ALL_SAMPLES))
+        self._spin_until(future.done, RECORD_TIMEOUT_S)
+        self.assertTrue(future.done(), msg=f"Replay of a corrupted selected scene was not answered:\n{self._read(corrupted_log)}")
+        response = future.result()
+        self.assertFalse(response.success, msg="A request for all samples succeeded although a selected scene is corrupted")
+        self.assertIn("IncompleteReplayError", response.message)
+        self._terminate_launch(corrupted_proc)
 
 
 # nuscenes is fully local and fast to generate with image/point-cloud decoding disabled, which

@@ -70,6 +70,14 @@ SKIPPED_CORRUPTED = "corrupted"
 SKIPPED_WITHOUT_SCENE_ID = "without stored scene ID"
 
 
+class IncompleteReplayError(RuntimeError):
+    """Raised instead of skipping rosbags or samples if every rosbag must be replayed completely.
+
+    A replay of explicitly selected scenes, e.g. of a benchmark, must not silently publish a subset
+    of them, see ``require_complete_replay`` of :class:`RosbagReplayAdapter`.
+    """
+
+
 class RosbagReplayAdapter:
     """Dataset adapter for replaying samples from existing rosbags instead of generating new ones from raw data.
 
@@ -85,6 +93,7 @@ class RosbagReplayAdapter:
         request_stored_topics: bool = False,
         topic_filter: Optional[Callable[[str], bool]] = None,
         storage: Optional[S3Storage] = None,
+        require_complete_replay: bool = False,
     ):
         """Initialize the adapter with existing rosbag paths and pre-register topic publishers.
 
@@ -100,13 +109,20 @@ class RosbagReplayAdapter:
                 :class:`~autonomy_datasets.datasets.topic_filter.TopicFilter`; all stored topics
                 are added if not given.
             storage: S3 storage holding the rosbags whose paths are S3 URIs.
+            require_complete_replay: Whether every rosbag must be replayed with all its samples,
+                e.g. the rosbags of explicitly selected scenes; a rosbag that is corrupted or lacks
+                its scene ID then raises :class:`IncompleteReplayError` instead of being skipped,
+                also once its data turns out to be corrupted while it is replayed.
 
         Raises:
             AssertionError: If no rosbag paths are provided.
+            IncompleteReplayError: If ``require_complete_replay`` is set and a rosbag cannot be
+                replayed.
         """
         self.data_publishers = data_publishers
         self.restore_map = restore_map
         self.storage = storage
+        self.require_complete_replay = require_complete_replay
         self.current_bag_index = 0
 
         assert len(rosbag_paths) > 0, "RosbagReplayAdapter requires at least one existing bag to replay from"
@@ -155,6 +171,11 @@ class RosbagReplayAdapter:
             self.rosbag_paths.append(bag_path)
             self.scene_ids[bag_path] = info.custom_data[SCENE_ID_METADATA_KEY]
             self.rosbag_infos[bag_path] = info
+        if require_complete_replay and self.skipped_rosbags:
+            raise IncompleteReplayError(
+                f"{len(self.skipped_rosbags)} of the {self.found_rosbag_count} rosbag(s) to replay cannot be replayed: "
+                + ", ".join(f"'{bag_path}' ({reason})" for bag_path, reason in self.skipped_rosbags.items())
+            )
         if filtered_topics:
             LOGGER.info(f"Not replaying stored topics excluded by the topic filter: {', '.join(sorted(filtered_topics))}")
         LOGGER.info(f"Replaying {self._rosbag_counts()}")
@@ -277,10 +298,13 @@ class RosbagReplayAdapter:
                     last_timestamp = timestamp
                 # the MCAP storage plugin ends reading at corrupted data without raising an error
                 if read_message_count < message_count:
-                    LOGGER.warn(
-                        f"Rosbag '{bag_path}' is corrupted, reading it ended after {read_message_count} of its "
-                        f"{message_count} requested messages; skipped its remaining samples"
+                    corruption = (
+                        f"Rosbag '{bag_path}' of scene '{scene_id}' is corrupted, reading it ended after "
+                        f"{read_message_count} of its {message_count} requested messages"
                     )
+                    if self.require_complete_replay:
+                        raise IncompleteReplayError(corruption)
+                    LOGGER.warn(f"{corruption}; skipped its remaining samples")
                     ended_early_count += 1
                 elif last_timestamp is not None:
                     # the last sample is not followed by a sample that would yield it, so it is
@@ -290,8 +314,12 @@ class RosbagReplayAdapter:
                     else:
                         i += 1
                         yield i, sample
+            except IncompleteReplayError:
+                raise
             except Exception as error:
                 # a rosbag that is corrupted within its data is only noticed while reading it
+                if self.require_complete_replay:
+                    raise IncompleteReplayError(f"Failed to read rosbag '{bag_path}' of scene '{scene_id}' ({error})") from error
                 LOGGER.warn(f"Failed to read rosbag '{bag_path}' ({error}); skipping its remaining samples")
                 ended_early_count += 1
 

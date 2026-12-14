@@ -67,8 +67,10 @@ With `replay_scenes`, only the rosbags of the listed scenes of the split are rep
 a benchmark selects, so that the others are not transferred either. A scene is listed by its ID, as
 `published_scene_ids` returns it, e.g. the scene token for nuScenes. A rosbag is selected by the
 scene ID it is named after, i.e. its name `<dataset>_<split>_<index>_<scene ID>` after the index,
-as the index only reflects the order the rosbags were generated in. Scenes of no stored rosbag are
-reported and skipped.
+as the index only reflects the order the rosbags were generated in. The selected scenes are replayed
+completely or not at all: the node fails if a selected scene has no rosbag, or its rosbag is corrupted
+or lacks its scene ID, and a sample request is answered as failed if the data of a selected scene
+turns out corrupted while it is replayed, so that a benchmark never runs on a subset of its scenes.
 
 ```bash
 ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes dataset_split:=mini_val \

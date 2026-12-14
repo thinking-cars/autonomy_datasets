@@ -1082,14 +1082,15 @@ class AutonomyDatasets(Node):
             if self.replay_scenes:
                 found_count = len(existing_bags)
                 existing_bags, missing = select_rosbags(existing_bags, self.replay_scenes, self.dataset, self.dataset_split)
-                for scene_id in missing:
-                    self.get_logger().warn(
-                        f"No rosbag of scene '{scene_id}' of split '{self.dataset_split}' in '{self.bag_root_dir}'"
-                    )
-                if found_count and not existing_bags:
+                if missing:
+                    # replaying the other scenes only would run a benchmark on a subset of the scenes it
+                    # selected, while a request for all samples would still succeed
+                    if not found_count:
+                        self._warn_about_other_version_rosbags()
                     self.get_logger().fatal(
-                        f"None of the {len(self.replay_scenes)} scene(s) of 'replay_scenes' is stored in the "
-                        f"{found_count} rosbag(s) of split '{self.dataset_split}' in '{self.bag_root_dir}'"
+                        f"No rosbag of {len(missing)} of the {len(self.replay_scenes)} scene(s) of 'replay_scenes' "
+                        f"among the {found_count} rosbag(s) of split '{self.dataset_split}' in '{self.bag_root_dir}': "
+                        + ", ".join(missing)
                     )
                     raise SystemExit(1)
                 self.get_logger().info(f"Replaying {len(existing_bags)} of {found_count} rosbag(s) of the split")
@@ -1164,6 +1165,9 @@ class AutonomyDatasets(Node):
                     request_stored_topics=self.replay_only,
                     topic_filter=self.topic_filter,
                     storage=self.s3_storage,
+                    # the selected scenes are replayed completely or not at all, rather than skipping
+                    # the rosbags or samples that cannot be replayed, see the check of 'replay_scenes'
+                    require_complete_replay=bool(self.replay_scenes),
                 )
             assert dataset_handler is not None
             write_rosbag_this_pass = self.write_rosbag and not replaying_existing_bags
@@ -1355,12 +1359,14 @@ class AutonomyDatasets(Node):
                 self._close_rosbag_writer(complete=True)
             finally:
                 scene_progress.close()
-                self.playback.pass_finished()
                 # discards the rosbag of a scene interrupted by an exception, e.g. by stopping the node
                 self._close_rosbag_writer()
                 if self.partial_rosbags_dir is not None:
                     self.partial_rosbags_dir.release()
                     self.partial_rosbags_dir = None
+            # only a pass that reached the end of the dataset completes a request for all samples; the
+            # request of a pass that raised is answered as failed when the error stops the playback
+            self.playback.pass_finished()
 
             # restart from the beginning if loop enabled
             if self.loop:

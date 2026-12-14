@@ -33,7 +33,9 @@ NODE_NAME = "datasets"
 NODE_NAMESPACE = "/"
 
 # Publishers every ROS node advertises; not part of the dataset output.
-INFRA_TOPICS = {"/parameter_events", "/rosout"}
+# topics the node advertises besides the data of the dataset, e.g. the atomic sample packets of publish_sample_packets,
+# which are only serialized while subscribed
+INFRA_TOPICS = {"/parameter_events", "/rosout", f"{NODE_NAMESPACE.rstrip('/')}/{NODE_NAME}/samples"}
 
 # Message type strings (as reported by the graph) mapped to their python classes.
 TYPE_MAP = {

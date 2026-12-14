@@ -13,6 +13,7 @@ import os
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import rosbag2_py
 import rosbag2_py._storage as rosbag2_storage
@@ -23,7 +24,7 @@ from point_cloud_transport_py import PointCloudCodec
 from rcl_interfaces.msg import Log
 from rclpy.serialization import serialize_message
 from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import Imu, PointCloud2, PointField
+from sensor_msgs.msg import CompressedImage, Imu, PointCloud2, PointField
 from std_msgs.msg import Header, String
 from tf2_msgs.msg import TFMessage
 
@@ -131,6 +132,36 @@ def compress_point_cloud(cloud: PointCloud2, transport: str) -> bytes:
     if _POINT_CLOUD_CODEC is None:
         _POINT_CLOUD_CODEC = PointCloudCodec()
     return _POINT_CLOUD_CODEC.encode(transport, serialize_message(cloud))
+
+
+def image(timestamp_ns: int, channels: int = 3, width: int = 64, height: int = 48) -> np.ndarray:
+    """Returns an RGB image, or a grayscale one of a single channel, of gradients varying with its receive time."""
+    offset = (timestamp_ns // 1_000_000) % 64
+    rows, columns = np.mgrid[0:height, 0:width]
+    rgb = np.stack([columns * 2 + offset, rows * 3 + offset, columns + rows], axis=-1).astype(np.uint8)
+    return rgb if channels == 3 else np.ascontiguousarray(rgb[..., 0])
+
+
+def compress_image(pixels: np.ndarray, timestamp_ns: int, extension: str, frame_id: str = "camera") -> CompressedImage:
+    """Returns an RGB or grayscale image compressed like by the 'compressed' transport of image_transport.
+
+    Args:
+        pixels: RGB image, or grayscale image of a single channel.
+        timestamp_ns: Timestamp the image is stamped with.
+        extension: Extension of the image format the image is compressed as, '.jpg' or '.png'.
+        frame_id: Frame the image is recorded in.
+    """
+    encoding = "rgb8" if pixels.ndim == 3 else "mono8"
+    # image_transport compresses color images in the channel order of OpenCV
+    compressed_encoding = "bgr8" if pixels.ndim == 3 else "mono8"
+    ok, data = cv2.imencode(extension, cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR) if pixels.ndim == 3 else pixels)
+    assert ok, f"Encoding an image as '{extension}' failed"
+    image_format = {".jpg": "jpeg", ".png": "png"}[extension]
+    return CompressedImage(
+        header=Header(frame_id=frame_id, stamp=stamp(timestamp_ns)),
+        format=f"{encoding}; {image_format} compressed {compressed_encoding}",
+        data=data.tobytes(),
+    )
 
 
 def recorded_messages(with_clock: bool = False) -> List[Tuple[str, Any, int]]:

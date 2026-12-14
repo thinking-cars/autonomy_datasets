@@ -37,9 +37,9 @@ their names: a topic is published if it matches any pattern of `include_topics` 
 not published is not loaded, and the same selection applies when replaying rosbags, also with
 `replay_only:=true`. Datasets generated from custom rosbags publish the recorded topics under their
 recorded names, unless they are remapped with `custom_rosbags_topic_remappings`, and are selected by
-these names, e.g. `exclude_topics: ["drivers/*/image/compressed"]`. Point clouds recorded compressed
-by point_cloud_transport, e.g. on `/lidar/points/cloudini`, are published decompressed on the topic
-named without the transport, e.g. `/lidar/points`.
+these names, e.g. `exclude_topics: ["drivers/*/image"]`, which also excludes the compressed images
+below them, e.g. `/drivers/front_camera/image/compressed`. Images and point clouds recorded
+compressed are published as recorded and decompressed, see below.
 
 ```yaml
 /**/*:
@@ -50,6 +50,29 @@ named without the transport, e.g. `/lidar/points`.
 
 ROS ignores empty lists in parameter files, so a parameter file that excludes no topic while
 overriding another one sets `exclude_topics: [""]`.
+
+##### Compressed Images and Point Clouds
+
+Camera images and point clouds can be stored compressed in the rosbags, e.g. as JPEG or by Cloudini,
+which takes a fraction of the size of raw ones; the datasets generated from custom rosbags store the
+images and point clouds recorded compressed as recorded. Such a topic is published as stored and
+also decompressed on the topic named without the transport, unless that topic is published itself:
+a topic of `sensor_msgs/msg/CompressedImage` named after the `compressed` transport of
+image_transport, e.g. `/camera/image/compressed`, as `sensor_msgs/msg/Image` on `/camera/image`, and
+a topic of `point_cloud_interfaces/msg/CompressedPointCloud2` named after a transport of
+point_cloud_transport, e.g. `/lidar/points/cloudini`, as `sensor_msgs/msg/PointCloud2` on
+`/lidar/points`. Messages are only decompressed while their topic has subscribers, as decompressing
+takes a few milliseconds, e.g. about 2 ms for a JPEG image of 1280x720 pixels and about 5 ms for a
+Cloudini point cloud of 131,072 points. With `wait_for_ack:=true`, a subscriber of either topic
+counts as a subscriber of the messages.
+
+##### Several Messages per Sample
+
+A sample may hold several messages of a topic, e.g. of an IMU recorded in a custom rosbag, which are
+published in the order they were received. A publisher queues up to 10 messages until its
+subscribers have received them; before publishing more messages of a sample, the node waits for the
+queued ones to be received, for at most a second each time, so that no message is dropped.
+Subscribers should use a queue depth holding the messages of a sample.
 
 ##### Streaming Rosbags from S3
 

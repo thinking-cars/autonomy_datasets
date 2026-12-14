@@ -6,7 +6,7 @@ import os
 import shutil
 import threading
 import time
-from typing import Any, cast, Optional, Union
+from typing import Any, Callable, cast, Optional, Union
 
 import rclpy
 import rclpy.exceptions
@@ -21,6 +21,7 @@ from rclpy.qos import DurabilityPolicy, Duration, HistoryPolicy, QoSProfile, Rel
 from rclpy.serialization import serialize_message
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
+from .datasets.compression import decompression
 from .datasets.custom_rosbags.custom_rosbags import CustomRosbagsAdapter
 from .datasets.dataset import DatasetAdapter, sample_messages
 from .datasets.driving.driving import (
@@ -55,6 +56,11 @@ from .datasets.waymo_open_dataset.waymo_open_dataset import WaymoOpenDatasetAdap
 from .datasets.zenseact_open_dataset.zenseact_open_dataset import ZenseactOpenDatasetAdapter
 from .playback_control import format_sample_ids, PlaybackController
 from .scene_progress import SceneProgress
+
+# Messages a publisher queues for its subscribers until they have received them. A sample holding more
+# messages of a topic waits for the queued ones to be received before publishing further ones, see
+# AutonomyDatasets._publish(), so that the depth only bounds the messages in flight, not those of a sample.
+PUBLISHER_QUEUE_DEPTH = 10
 
 # Lanelet2 map without any primitive, published while the map origin is switched between scenes.
 BLANK_MAP_CONTENTS = '<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6" generator="autonomy_datasets"/>\n'
@@ -815,6 +821,11 @@ class AutonomyDatasets(Node):
         for topic in ("/tf_static", "/tf"):
             if self.topic_filter(topic):
                 self.data_publishers[topic] = None
+        # publisher of the decompressed messages of each topic of compressed images or point clouds, which
+        # are stored compressed, with the function decompressing them, by the topic of the compressed messages
+        self.decompressed_publishers: dict[str, tuple[Publisher, Callable[[Any], Any]]] = {}
+        # topics of compressed messages that could not be decompressed, which is reported once per topic
+        self._undecompressable_topics: set[str] = set()
 
         # rosbag writer will be initalized in publish_data()
         self.rosbag_writer = None
@@ -998,6 +1009,14 @@ class AutonomyDatasets(Node):
         self._close_rosbag_writer()
         super().destroy_node()
 
+    def _publishers_of(self, topic: str) -> list[Publisher]:
+        """Return the publishers of a topic of the dataset, including the one of its decompressed messages, if any."""
+        publisher = self.data_publishers[topic]
+        assert publisher is not None
+        if topic in self.decompressed_publishers:
+            return [publisher, self.decompressed_publishers[topic][0]]
+        return [publisher]
+
     def _get_connected_subscriber_names(self, topic: str) -> list[str]:
         """Return connected subscriber node names for a topic."""
         subscriber_names = []
@@ -1012,15 +1031,77 @@ class AutonomyDatasets(Node):
     def _log_publisher_connection_overview(self):
         """Log published topics and currently connected subscriber nodes."""
         self.get_logger().info("Published topic connection overview:")
-        for topic, publisher in self.data_publishers.items():
-            assert publisher is not None
-            resolved_topic = publisher.topic_name
-            subscriber_names = self._get_connected_subscriber_names(resolved_topic)
-            if subscriber_names:
-                subscribers = ", ".join(f"✓ {name}" for name in subscriber_names)
-                self.get_logger().info(f"  {resolved_topic}: {subscribers}")
-            else:
-                self.get_logger().info(f"  {resolved_topic}: waiting for subscribers")
+        for topic in self.data_publishers:
+            for publisher in self._publishers_of(topic):
+                resolved_topic = publisher.topic_name
+                subscriber_names = self._get_connected_subscriber_names(resolved_topic)
+                if subscriber_names:
+                    subscribers = ", ".join(f"✓ {name}" for name in subscriber_names)
+                    self.get_logger().info(f"  {resolved_topic}: {subscribers}")
+                else:
+                    self.get_logger().info(f"  {resolved_topic}: waiting for subscribers")
+
+    def _create_decompressed_publisher(self, topic: str, message_type: str, qos_profile: QoSProfile):
+        """Create the publisher of the decompressed messages of a topic of compressed images or point clouds.
+
+        The messages are published decompressed on the topic named without the transport, e.g. on
+        '/camera/image' for '/camera/image/compressed' or on '/lidar/points' for '/lidar/points/cloudini',
+        unless that topic is published itself, see :func:`decompression`.
+        """
+        try:
+            topic_decompression = decompression(topic, message_type)
+        except ValueError as error:
+            self.get_logger().warn(f"Publishing '{topic}' only compressed, as {error}")
+            return
+        if topic_decompression is None:
+            return
+        published_topics = {self.resolve_topic_name(published_topic) for published_topic in self.data_publishers}
+        if self.resolve_topic_name(topic_decompression.topic) in published_topics:
+            return
+        publisher = self.create_publisher(topic_decompression.message_class, topic_decompression.topic, qos_profile=qos_profile)
+        self.decompressed_publishers[topic] = (publisher, topic_decompression.decompress)
+        self.get_logger().info(f"Publishing '{topic}' also decompressed on '{publisher.topic_name}' while it has subscribers")
+
+    def _publish(self, topic: str, message: Any, index: int):
+        """Publish a message of a topic of a sample, and its decompressed message, if any.
+
+        A publisher queues only the latest messages its subscribers have not received yet, so that
+        publishing more messages than its queue holds, e.g. the messages a sample holds of an IMU,
+        would drop the earlier ones. Before publishing more of them, the queued messages are waited
+        for to be received, for at most a second, so that no message of a sample is dropped.
+
+        Args:
+            topic: Topic of the message.
+            message: Message to publish.
+            index: Index of the message among the messages of the topic the sample holds.
+        """
+        publishers = self._publishers_of(topic)
+        for publisher in publishers:
+            qos_profile = publisher.qos_profile
+            queue_full = qos_profile.history == HistoryPolicy.KEEP_LAST and index > 0 and index % qos_profile.depth == 0
+            if queue_full and publisher.get_subscription_count() > 0:
+                publisher.wait_for_all_acked(Duration(seconds=1.0))
+        publishers[0].publish(message)
+        if topic in self.decompressed_publishers:
+            self._publish_decompressed(topic, message)
+
+    def _publish_decompressed(self, topic: str, message: Any):
+        """Publish a message of a topic of compressed images or point clouds decompressed, if its topic has subscribers."""
+        publisher, decompress = self.decompressed_publishers[topic]
+        # messages are only decompressed for subscribers, as decompressing a message takes milliseconds
+        if publisher.get_subscription_count() == 0:
+            return
+        try:
+            decompressed = decompress(message)
+        except ValueError as error:
+            if topic not in self._undecompressable_topics:
+                self._undecompressable_topics.add(topic)
+                self.get_logger().warn(
+                    f"Messages of '{topic}' that cannot be decompressed, e.g. as their data is corrupt, are not "
+                    f"published on '{publisher.topic_name}': {error}"
+                )
+            return
+        publisher.publish(decompressed)
 
     def create_dataset_adapter(self, stored_scene_ids: set[str]) -> DatasetAdapter:
         """Create the adapter generating the samples of the dataset from its raw data.
@@ -1270,16 +1351,14 @@ class AutonomyDatasets(Node):
                     elif topic == "/tf":
                         self.data_publishers[topic] = self.tf_broadcaster.pub_tf
                     else:
-                        self.data_publishers[topic] = self.create_publisher(
-                            msg_type,
-                            topic,
-                            qos_profile=QoSProfile(
-                                reliability=ReliabilityPolicy.RELIABLE,
-                                durability=DurabilityPolicy.VOLATILE,
-                                history=HistoryPolicy.KEEP_LAST,
-                                depth=1,
-                            ),
+                        qos_profile = QoSProfile(
+                            reliability=ReliabilityPolicy.RELIABLE,
+                            durability=DurabilityPolicy.VOLATILE,
+                            history=HistoryPolicy.KEEP_LAST,
+                            depth=PUBLISHER_QUEUE_DEPTH,
                         )
+                        self.data_publishers[topic] = self.create_publisher(msg_type, topic, qos_profile=qos_profile)
+                        self._create_decompressed_publisher(topic, msg_type_str, qos_profile)
                     publisher = self.data_publishers[topic]
                     if publisher is None:
                         raise RuntimeError(f"Failed to create publisher for topic '{topic}'")
@@ -1295,7 +1374,14 @@ class AutonomyDatasets(Node):
                     for topic, publisher in self.data_publishers.items():
                         assert publisher is not None
                         resolved_topic = publisher.topic_name
-                        subscriber_names = self._get_connected_subscriber_names(resolved_topic)
+                        # compressed messages are also received by the subscribers of their decompressed messages
+                        subscriber_names = sorted(
+                            {
+                                name
+                                for topic_publisher in self._publishers_of(topic)
+                                for name in self._get_connected_subscriber_names(topic_publisher.topic_name)
+                            }
+                        )
                         connection_snapshot.append((resolved_topic, tuple(subscriber_names)))
                         if not subscriber_names:
                             all_connected = False
@@ -1357,9 +1443,9 @@ class AutonomyDatasets(Node):
                     # published and written in their order
                     for topic, publisher in self.data_publishers.items():
                         assert publisher is not None
-                        for msg in sample_messages(sample, topic):
+                        for index, msg in enumerate(sample_messages(sample, topic)):
                             if self.publish_samples and publish_sample:
-                                publisher.publish(msg)
+                                self._publish(topic, msg, index)
                             if write_rosbag_this_pass:
                                 assert self.rosbag_writer is not None
                                 self.rosbag_writer.write(
@@ -1373,10 +1459,12 @@ class AutonomyDatasets(Node):
                         all_acknowledged = False
                         while not all_acknowledged:
                             all_acknowledged = True
-                            for topic, publisher in self.data_publishers.items():
-                                assert publisher is not None
-                                if publisher.get_subscription_count() > 0:
-                                    all_acknowledged = all_acknowledged and publisher.wait_for_all_acked(Duration(seconds=1.0))
+                            for topic in self.data_publishers:
+                                for publisher in self._publishers_of(topic):
+                                    if publisher.get_subscription_count() > 0:
+                                        all_acknowledged = all_acknowledged and publisher.wait_for_all_acked(
+                                            Duration(seconds=1.0)
+                                        )
                         self.get_logger().debug("All subscribers acknowledged receipt of message")
 
                     # reported after the acknowledgement, so that a request is only answered once

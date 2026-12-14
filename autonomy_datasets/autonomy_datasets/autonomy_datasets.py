@@ -42,7 +42,7 @@ from .datasets.rosbag.rosbag import (
     get_rosbag_root_dir,
     get_stored_scene_ids,
     list_rosbag_versions,
-    parse_rosbag_names,
+    parse_scene_ids,
     PARTIAL_ROSBAGS_DIRNAME,
     PartialRosbagsDir,
     read_complete_rosbag_metadata,
@@ -177,12 +177,14 @@ class AutonomyDatasets(Node):
             add_to_auto_reconfigurable_params=False,
             read_only=True,
         )
-        self.replay_rosbags = parse_rosbag_names(
+        self.replay_scenes = parse_scene_ids(
             self.declare_and_load_parameter(
-                name="replay_rosbags",
+                name="replay_scenes",
                 param_type=rclpy.Parameter.Type.STRING,
-                description="comma-separated names of the existing rosbags of the split to replay, e.g. "
-                "'nuscenes_mini_val_00001_scene-0061'; all rosbags of the split if empty; implies 'replay_only:=true'",
+                description="comma-separated IDs of the scenes of the split to replay from existing rosbags, as "
+                "'published_scene_ids' returns them, e.g. nuScenes scene tokens; a rosbag is selected by the scene ID "
+                "it is named after, i.e. its name after '<dataset>_<split>_<index>_'; all rosbags of the split if "
+                "empty; implies 'replay_only:=true'",
                 default="",
                 add_to_auto_reconfigurable_params=False,
                 read_only=True,
@@ -287,13 +289,13 @@ class AutonomyDatasets(Node):
             # starts downloading the whole dataset, only to select the topics to replay
             self.get_logger().info("Only replaying the rosbags in S3, as 'rosbag_s3_url' implies 'replay_only:=true'")
             self.replay_only = True
-        if self.replay_rosbags and (self.overwrite_rosbag or self.continue_from_latest):
+        if self.replay_scenes and (self.overwrite_rosbag or self.continue_from_latest):
             # a selection of the existing rosbags is only replayed, never written
-            self.get_logger().fatal("replay_rosbags is not supported with overwrite_rosbag:=true or continue:=true")
+            self.get_logger().fatal("replay_scenes is not supported with overwrite_rosbag:=true or continue:=true")
             raise SystemExit(1)
-        if self.replay_rosbags and not self.replay_only:
+        if self.replay_scenes and not self.replay_only:
             # without, the scenes of the rosbags not selected would be generated from the raw data
-            self.get_logger().info("Only replaying the selected rosbags, as 'replay_rosbags' implies 'replay_only:=true'")
+            self.get_logger().info("Only replaying the selected scenes, as 'replay_scenes' implies 'replay_only:=true'")
             self.replay_only = True
         self.wait_for_ack = self.declare_and_load_parameter(
             name="wait_for_ack",
@@ -1077,14 +1079,16 @@ class AutonomyDatasets(Node):
                 self.dataset_version,
                 storage=self.s3_storage,
             )
-            if self.replay_rosbags:
+            if self.replay_scenes:
                 found_count = len(existing_bags)
-                existing_bags, missing = select_rosbags(existing_bags, self.replay_rosbags)
-                for name in missing:
-                    self.get_logger().warn(f"No rosbag '{name}' of split '{self.dataset_split}' in '{self.bag_root_dir}'")
+                existing_bags, missing = select_rosbags(existing_bags, self.replay_scenes, self.dataset, self.dataset_split)
+                for scene_id in missing:
+                    self.get_logger().warn(
+                        f"No rosbag of scene '{scene_id}' of split '{self.dataset_split}' in '{self.bag_root_dir}'"
+                    )
                 if found_count and not existing_bags:
                     self.get_logger().fatal(
-                        f"None of the {len(self.replay_rosbags)} rosbag(s) of 'replay_rosbags' is among the "
+                        f"None of the {len(self.replay_scenes)} scene(s) of 'replay_scenes' is stored in the "
                         f"{found_count} rosbag(s) of split '{self.dataset_split}' in '{self.bag_root_dir}'"
                     )
                     raise SystemExit(1)

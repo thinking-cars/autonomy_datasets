@@ -542,29 +542,61 @@ def rosbag_name(bag_path: str) -> str:
     return os.path.basename(bag_path.rstrip("/"))
 
 
-def parse_rosbag_names(value: str) -> list[str]:
-    """Returns the rosbag names of a comma-separated list, e.g. of the 'replay_rosbags' parameter."""
-    return list(dict.fromkeys(name.strip() for name in value.split(",") if name.strip()))
+def scene_id_from_rosbag_name(bag_path: str, dataset: str, dataset_split: str) -> Optional[str]:
+    """Returns the scene ID a rosbag is named after, i.e. its name after ``<dataset>_<split>_<index>_``.
+
+    Unlike the scene index, which depends on the order the rosbags were generated in, the scene ID
+    names the same scene in every storage and after regenerating the rosbags.
+
+    Args:
+        bag_path: Path or S3 URI of the rosbag directory.
+        dataset: Name of the dataset.
+        dataset_split: Split of the dataset.
+
+    Returns:
+        The scene ID, which may contain underscores, or None if the rosbag is not named after a
+        scene of the split.
+    """
+    prefix = f"{dataset}_{dataset_split}_"
+    bag_name = rosbag_name(bag_path)
+    if not bag_name.startswith(prefix):
+        return None
+    scene_index, _, scene_id = bag_name[len(prefix) :].partition("_")
+    if not scene_index.isdigit() or not scene_id:
+        return None
+    return scene_id
 
 
-def select_rosbags(existing_bags: list[str], names: list[str]) -> Tuple[list[str], list[str]]:
-    """Selects the rosbags to replay among the existing ones by their names.
+def parse_scene_ids(value: str) -> list[str]:
+    """Returns the scene IDs of a comma-separated list, e.g. of the 'replay_scenes' parameter."""
+    return list(dict.fromkeys(scene_id.strip() for scene_id in value.split(",") if scene_id.strip()))
+
+
+def select_rosbags(
+    existing_bags: list[str], scene_ids: list[str], dataset: str, dataset_split: str
+) -> Tuple[list[str], list[str]]:
+    """Selects the rosbags to replay among the existing ones by the IDs of their scenes.
+
+    A rosbag is selected by the scene ID it is named after, see :func:`scene_id_from_rosbag_name`,
+    so that the rosbags that are not selected are never read, e.g. not transferred from S3.
 
     Args:
         existing_bags: Paths or S3 URIs of the existing rosbags, e.g. of ``find_existing_rosbags``.
-        names: Names of the rosbags to replay, e.g. ``nuscenes_v1.0-mini_00001_scene-0061``; all
-            existing rosbags are selected if empty.
+        scene_ids: IDs of the scenes to replay, e.g. nuScenes scene tokens, as replaying them
+            publishes them; all existing rosbags are selected if empty.
+        dataset: Name of the dataset.
+        dataset_split: Split of the dataset.
 
     Returns:
-        The selected rosbags in the order of ``existing_bags``, and the names that match no
+        The selected rosbags in the order of ``existing_bags``, and the scene IDs that match no
         existing rosbag.
     """
-    if not names:
+    if not scene_ids:
         return list(existing_bags), []
-    wanted = set(names)
-    selected = [bag for bag in existing_bags if rosbag_name(bag) in wanted]
-    found = {rosbag_name(bag) for bag in selected}
-    return selected, [name for name in names if name not in found]
+    wanted = set(scene_ids)
+    selected = [bag for bag in existing_bags if scene_id_from_rosbag_name(bag, dataset, dataset_split) in wanted]
+    found = {scene_id_from_rosbag_name(bag, dataset, dataset_split) for bag in selected}
+    return selected, [scene_id for scene_id in scene_ids if scene_id not in found]
 
 
 def get_latest_stored_scene_index(existing_bags: list[str], dataset: str, dataset_split: str) -> int:
@@ -661,7 +693,6 @@ def get_stored_scene_ids(existing_bags: list[str], dataset: str, dataset_split: 
         dataset: Name of the dataset.
         dataset_split: Split of the dataset.
     """
-    prefix = f"{dataset}_{dataset_split}_"
     metadata_io = rosbag2_py.MetadataIo()
     scene_ids = set()
     for bag_path in existing_bags:
@@ -670,9 +701,8 @@ def get_stored_scene_ids(existing_bags: list[str], dataset: str, dataset_split: 
         except RuntimeError:
             scene_id = None
         if scene_id is None:
-            bag_name = os.path.basename(bag_path)
-            scene_index, _, scene_id = bag_name[len(prefix) :].partition("_") if bag_name.startswith(prefix) else ("", "", "")
-            if not scene_index.isdigit() or not scene_id:
+            scene_id = scene_id_from_rosbag_name(bag_path, dataset, dataset_split)
+            if scene_id is None:
                 LOGGER.warn(f"Cannot determine the scene stored in rosbag '{bag_path}'; its scene is generated again")
                 continue
         scene_ids.add(scene_id)

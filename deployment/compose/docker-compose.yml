@@ -20,7 +20,7 @@ services:
       CONTINUE: false
       OVERWRITE_ROSBAG: false
       REPLAY_ONLY: false
-      REPLAY_ROSBAGS: ""
+      REPLAY_SCENES: ""
       ROSBAG_S3_URL: ""
       S3_ENDPOINT_URL: ""
       S3_VERIFY_TLS: true
@@ -48,7 +48,7 @@ services:
           continue:=$${CONTINUE} \
           overwrite_rosbag:=$${OVERWRITE_ROSBAG} \
           replay_only:=$${REPLAY_ONLY} \
-          $${REPLAY_ROSBAGS:+replay_rosbags:=$${REPLAY_ROSBAGS}} \
+          $${REPLAY_SCENES:+replay_scenes:=$${REPLAY_SCENES}} \
           $${ROSBAG_S3_URL:+rosbag_s3_url:=$${ROSBAG_S3_URL}} \
           $${S3_ENDPOINT_URL:+s3_endpoint_url:=$${S3_ENDPOINT_URL}} \
           s3_verify_tls:=$${S3_VERIFY_TLS} \

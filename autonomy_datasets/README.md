@@ -63,14 +63,17 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes \
   rosbag_s3_url:=s3://<bucket>/<prefix> s3_endpoint_url:=https://<minio server>:9000
 ```
 
-With `replay_rosbags`, only the named rosbags of the split are replayed, e.g. the scenes a benchmark
-selects, so that the others are not transferred either. A rosbag is named by its directory, i.e.
-`<dataset>_<split>_<index>_<scene>`; names of no stored rosbag are reported and skipped.
+With `replay_scenes`, only the rosbags of the listed scenes of the split are replayed, e.g. the scenes
+a benchmark selects, so that the others are not transferred either. A scene is listed by its ID, as
+`published_scene_ids` returns it, e.g. the scene token for nuScenes. A rosbag is selected by the
+scene ID it is named after, i.e. its name `<dataset>_<split>_<index>_<scene ID>` after the index,
+as the index only reflects the order the rosbags were generated in. Scenes of no stored rosbag are
+reported and skipped.
 
 ```bash
 ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes dataset_split:=mini_val \
   rosbag_s3_url:=s3://<bucket>/<prefix> s3_endpoint_url:=https://<minio server>:9000 \
-  replay_rosbags:=nuscenes_mini_val_00001_scene-0061,nuscenes_mini_val_00003_scene-0553
+  replay_scenes:=fcbccedd61424f1b85dcbf8f897f9754,325cef682f064c55a255f2625c533b75
 ```
 
 The TLS certificate of the S3 server is verified. For a server whose certificate does not verify,
@@ -123,7 +126,7 @@ flowchart LR
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |
 | `origin_lon` | `float` | `0.0` | WGS84 longitude of the current scene's map origin |
-| `replay_rosbags` | `string` | - | comma-separated names of the existing rosbags of the split to replay, e.g. 'nuscenes_mini_val_00001_scene-0061'; all rosbags of the split if empty; implies 'replay_only:=true' |
+| `replay_scenes` | `string` | - | comma-separated IDs of the scenes of the split to replay from existing rosbags, as 'published_scene_ids' returns them, e.g. nuScenes scene tokens; a rosbag is selected by the scene ID it is named after, i.e. its name after '<dataset>_<split>_<index>_'; all rosbags of the split if empty; implies 'replay_only:=true' |
 | `waymo_lidar_object_list_filter_cam_front` | `bool` | `false` | use only objects covered by front camera |
 | `waymo_min_lidar_points_in_bbox` | `int` | `1` | minimum number of lidar points required in a bounding box |
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
@@ -177,7 +180,7 @@ flowchart LR
 | `continue` | `"false"` | continue writing rosbags of the scenes not stored yet without replaying existing rosbags |
 | `overwrite_rosbag` | `"false"` | overwrite existing rosbag instead of replaying |
 | `replay_only` | `"false"` | only replay existing rosbags, which does not require the raw data of the dataset |
-| `replay_rosbags` | `""` | comma-separated names of the existing rosbags of the split to replay; all if empty; implies replay_only:=true |
+| `replay_scenes` | `""` | comma-separated IDs of the scenes of the split to replay from existing rosbags; all if empty; implies replay_only:=true |
 | `rosbag_s3_url` | `""` | S3 URI of a datasets directory to stream existing rosbags from, e.g. 's3://bucket/datasets'; implies replay_only:=true |
 | `s3_endpoint_url` | `""` | URL of the S3 server to stream rosbags from (environment variable 'AWS_ENDPOINT_URL' if empty) |
 | `s3_verify_tls` | `"true"` | verify the TLS certificate of the S3 server; 'false' only for one whose certificate does not verify, e.g. a self-signed one |

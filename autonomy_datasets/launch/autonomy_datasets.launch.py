@@ -86,9 +86,9 @@ def generate_launch_description():
             description="only replay existing rosbags, which does not require the raw data of the dataset",
         ),
         DeclareLaunchArgument(
-            "replay_rosbags",
+            "replay_scenes",
             default_value="",
-            description="comma-separated names of the existing rosbags of the split to replay; all if empty; "
+            description="comma-separated IDs of the scenes of the split to replay from existing rosbags; all if empty; "
             "implies replay_only:=true",
         ),
         DeclareLaunchArgument(
@@ -181,7 +181,7 @@ def generate_launch_description():
                 {"continue": LaunchConfiguration("continue")},
                 {"overwrite_rosbag": LaunchConfiguration("overwrite_rosbag")},
                 {"replay_only": LaunchConfiguration("replay_only")},
-                {"replay_rosbags": LaunchConfiguration("replay_rosbags")},
+                {"replay_scenes": LaunchConfiguration("replay_scenes")},
                 {"rosbag_s3_url": LaunchConfiguration("rosbag_s3_url")},
                 {"s3_endpoint_url": LaunchConfiguration("s3_endpoint_url")},
                 {"s3_verify_tls": LaunchConfiguration("s3_verify_tls")},

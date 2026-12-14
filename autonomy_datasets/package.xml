@@ -20,6 +20,7 @@
   <depend>perception_msgs</depend>
   <depend>perception_msgs_utils</depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
 
   <exec_depend>autonomy_datasets_rviz_plugins</exec_depend>
   <exec_depend>lanelet2_rviz_display</exec_depend>

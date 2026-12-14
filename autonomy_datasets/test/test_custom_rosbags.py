@@ -14,18 +14,12 @@ import tempfile
 import unittest
 from collections import Counter
 
-import numpy as np
 from autonomy_datasets.autonomy_datasets import message_type_of_topic
+from autonomy_datasets.datasets.compression import COMPRESSED_IMAGE_TYPE, COMPRESSED_POINT_CLOUD_TYPE
 from autonomy_datasets.datasets.custom_rosbags.custom_rosbags import (
     CustomRosbagsAdapter,
     find_input_rosbags,
     parse_topic_remappings,
-)
-from autonomy_datasets.datasets.custom_rosbags.point_cloud_decompression import (
-    COMPRESSED_POINT_CLOUD_TYPE,
-    point_cloud_decompressor,
-    POINT_CLOUD_TYPE,
-    split_transport_topic,
 )
 from autonomy_datasets.datasets.dataset import add_sample_message, sample_messages
 from autonomy_datasets.datasets.rosbag.rosbag import create_rosbag_writer, RosbagReplayAdapter
@@ -34,8 +28,10 @@ from autonomy_datasets.datasets.utils import message_class
 from custom_rosbag_recordings import (
     CLOCK_OFFSET_NS,
     CLOCK_START_NS,
+    compress_image,
     compress_point_cloud,
     DURATION_NS,
+    image,
     point_cloud,
     recorded_messages,
     stamp,
@@ -46,7 +42,8 @@ from custom_rosbag_recordings import (
     write_recording_file,
 )
 from point_cloud_interfaces.msg import CompressedPointCloud2
-from rclpy.serialization import serialize_message
+from rclpy.serialization import deserialize_message, serialize_message
+from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import Header
 
 SAMPLE_PERIOD_NS = 100_000_000
@@ -87,18 +84,27 @@ UNKNOWN_TRANSPORT_TOPIC = "/sensors/camera/points/unknown"
 # period of the recorded point clouds
 POINT_CLOUD_PERIOD_NS = 100_000_000
 
-# largest deviation of the decompressed point coordinates by transport; cloudini quantizes them with a resolution of 1 mm
-TRANSPORT_TOLERANCES = {"cloudini": 0.001, "zstd": 0.0}
+# images recorded compressed, by the image format they are compressed as and their number of channels
+COMPRESSED_IMAGES = {
+    "/sensors/camera_front/image/compressed": (".jpg", 3),
+    "/sensors/camera_mono/image/compressed": (".png", 1),
+    # compressed by another publisher than image_transport, so that its topic is not named after a transport
+    "/sensors/camera_left/jpeg": (".jpg", 3),
+}
+
+# recorded depth images compressed by image_transport's 'compressedDepth' transport
+DEPTH_IMAGE_TOPIC = "/sensors/camera_depth/image/compressedDepth"
+
+# period of the recorded images
+IMAGE_PERIOD_NS = 100_000_000
 
 # message types of custom rosbags whose packages are dependencies of the node
 SUPPORTED_MESSAGE_TYPES = (
-    "ackermann_msgs/msg/AckermannDriveStamped",
     "etsi_its_cam_msgs/msg/CAM",
     "etsi_its_cpm_ts_msgs/msg/CollectivePerceptionMessage",
     "point_cloud_interfaces/msg/CompressedPointCloud2",
     "route_planning_msgs/msg/Route",
     "trajectory_planning_msgs/msg/Trajectory",
-    "vision_msgs/msg/Detection2DArray",
 )
 
 
@@ -382,121 +388,60 @@ class TestSupportedMessageTypes(unittest.TestCase):
     """The message types of custom rosbags whose packages are dependencies of the node are installed."""
 
     def test_message_types_are_installed(self):
-        """The message types are installed, and the point clouds compressed by cloudini can be decompressed."""
+        """The message types are installed."""
         for message_type in SUPPORTED_MESSAGE_TYPES:
             with self.subTest(message_type=message_type):
                 self.assertIsNotNone(message_class(message_type))
-        self.assertLessEqual({"cloudini", "draco", "zlib", "zstd"}, point_cloud_decompressor().transports)
-
-    def test_splits_transport_topic(self):
-        """A topic of compressed point clouds is named after the topic of the point clouds and the transport."""
-        self.assertEqual(split_transport_topic("/lidar/points/cloudini"), ("/lidar/points", "cloudini"))
 
 
-class TestCompressedPointClouds(CustomRosbagsTestBase):
-    """Point clouds recorded compressed by point_cloud_transport are converted decompressed on the topic of the point clouds."""
+class TestCompressedMessages(CustomRosbagsTestBase):
+    """Images and point clouds recorded compressed are converted as recorded, as they take a fraction of the size of raw ones."""
 
-    @staticmethod
-    def _recording():
-        """Returns the topics and messages of a recording of compressed point clouds, see :func:`write_recording`."""
-        topics = {
-            f"{topic}/{transport}": (COMPRESSED_POINT_CLOUD_TYPE, False) for topic, transport in COMPRESSED_POINT_CLOUDS.items()
-        }
-        topics[UNKNOWN_TRANSPORT_TOPIC] = (COMPRESSED_POINT_CLOUD_TYPE, False)
+    def _write_recording(self) -> dict:
+        """Writes a recording of compressed images and point clouds, returning the recorded messages by their topic."""
+        point_cloud_topics = [f"{topic}/{transport}" for topic, transport in COMPRESSED_POINT_CLOUDS.items()]
+        topics = {topic: (COMPRESSED_IMAGE_TYPE, False) for topic in [*COMPRESSED_IMAGES, DEPTH_IMAGE_TOPIC]}
+        topics.update({topic: (COMPRESSED_POINT_CLOUD_TYPE, False) for topic in [*point_cloud_topics, UNKNOWN_TRANSPORT_TOPIC]})
         messages = []
+        for receive_ns in range(START_NS, START_NS + DURATION_NS + 1, IMAGE_PERIOD_NS):
+            for topic, (extension, channels) in COMPRESSED_IMAGES.items():
+                messages.append((topic, compress_image(image(receive_ns, channels), receive_ns, extension), receive_ns))
+            depth_image = CompressedImage(header=Header(stamp=stamp(receive_ns)), format="16UC1; compressedDepth png")
+            messages.append((DEPTH_IMAGE_TOPIC, depth_image, receive_ns))
         for receive_ns in range(START_NS, START_NS + DURATION_NS + 1, POINT_CLOUD_PERIOD_NS):
             for topic, transport in COMPRESSED_POINT_CLOUDS.items():
-                messages.append((f"{topic}/{transport}", compress_point_cloud(point_cloud(receive_ns), transport), receive_ns))
+                compressed = compress_point_cloud(point_cloud(receive_ns), transport)
+                messages.append((f"{topic}/{transport}", deserialize_message(compressed, CompressedPointCloud2), receive_ns))
             messages.append((UNKNOWN_TRANSPORT_TOPIC, CompressedPointCloud2(format="unknown"), receive_ns))
-        return topics, messages
+        messages.sort(key=lambda message: message[2])
+        write_recording(self.recording_path, messages=messages, topics=topics)
+        recorded_messages: dict = {}
+        for topic, message, _ in messages:
+            recorded_messages.setdefault(topic, []).append(message)
+        return recorded_messages
 
-    def _write_recording(self, topics=None, messages=None):
-        """Writes a recording of compressed point clouds, or of the given topics and messages."""
-        recorded_topics, recorded_messages = self._recording()
-        write_recording(
-            self.recording_path,
-            messages=recorded_messages if messages is None else messages,
-            topics=recorded_topics if topics is None else topics,
-        )
-
-    @staticmethod
-    def _point_clouds(samples, topic) -> list:
-        """Returns the point clouds of a topic of all samples."""
-        return [cloud for sample in samples for cloud in sample_messages(sample, topic)]
-
-    def test_registers_decompressed_topics(self):
-        """Compressed point clouds are published as point clouds on the topic named without their transport."""
-        self._write_recording()
+    def test_converts_compressed_messages_as_recorded(self):
+        """Each recorded compressed image and point cloud is published unchanged on its recorded topic."""
+        recorded_messages = self._write_recording()
         adapter = self._adapter()
-        self.assertEqual(adapter.topic_types, {topic: POINT_CLOUD_TYPE for topic in COMPRESSED_POINT_CLOUDS})
-        (rosbag,) = adapter.input_rosbags
-        self.assertEqual(
-            rosbag.point_cloud_transports,
-            {f"{topic}/{transport}": transport for topic, transport in COMPRESSED_POINT_CLOUDS.items()},
-        )
-        # the topic filter selects the published topics by their names without the transport
-        adapter = self._adapter(topic_filter=TopicFilter(exclude=["*/cloudini", "*/zstd"]))
-        self.assertEqual(set(adapter.topic_types), set(COMPRESSED_POINT_CLOUDS))
+        recorded_types = {
+            topic: COMPRESSED_POINT_CLOUD_TYPE if isinstance(messages[0], CompressedPointCloud2) else COMPRESSED_IMAGE_TYPE
+            for topic, messages in recorded_messages.items()
+        }
+        self.assertEqual(adapter.topic_types, recorded_types)
+        samples = self._samples(adapter)
+        for topic, messages in recorded_messages.items():
+            with self.subTest(topic=topic):
+                self.assertEqual([message for sample in samples for message in sample_messages(sample, topic)], messages)
 
-    def test_decompresses_point_clouds(self):
-        """Each recorded point cloud is published decompressed, with its header, fields and points."""
+    def test_filters_compressed_messages_by_their_raw_topic(self):
+        """A pattern naming an image or point cloud topic also selects the topic of its compressed messages below it."""
         self._write_recording()
-        samples = self._samples(self._adapter())
-        recorded_count = DURATION_NS // POINT_CLOUD_PERIOD_NS + 1
-        for topic, transport in COMPRESSED_POINT_CLOUDS.items():
-            with self.subTest(transport=transport):
-                clouds = self._point_clouds(samples, topic)
-                self.assertEqual(len(clouds), recorded_count)
-                for cloud in clouds:
-                    original = point_cloud(stamp_ns(cloud.header.stamp))
-                    self.assertEqual(cloud.header, original.header)
-                    self.assertEqual(cloud.fields, original.fields)
-                    self.assertEqual(
-                        (cloud.height, cloud.width, cloud.point_step, cloud.row_step, cloud.is_bigendian),
-                        (original.height, original.width, original.point_step, original.row_step, original.is_bigendian),
-                    )
-                    np.testing.assert_allclose(
-                        np.frombuffer(cloud.data, dtype=np.float32),
-                        np.frombuffer(original.data, dtype=np.float32),
-                        rtol=0,
-                        atol=TRANSPORT_TOLERANCES[transport],
-                    )
-                self.assertFalse(any(f"{topic}/{transport}" in sample for sample in samples))
-        self.assertFalse(any(UNKNOWN_TRANSPORT_TOPIC in sample or "/sensors/camera/points" in sample for sample in samples))
-
-    def test_skips_corrupt_point_clouds(self):
-        """A point cloud that cannot be decompressed is skipped, while the others are converted."""
-        topics, messages = self._recording()
-        lidar_topic = "/sensors/lidar_top/points/cloudini"
-        corrupt_index = next(index for index, (topic, _, _) in enumerate(messages) if topic == lidar_topic)
-        _, _, receive_ns = messages[corrupt_index]
-        corrupt = CompressedPointCloud2(header=Header(stamp=stamp(receive_ns)), compressed_data=b"corrupt")
-        messages[corrupt_index] = (lidar_topic, corrupt, receive_ns)
-        self._write_recording(topics, messages)
-
-        samples = self._samples(self._adapter())
-        clouds = self._point_clouds(samples, "/sensors/lidar_top/points")
-        self.assertEqual(len(clouds), DURATION_NS // POINT_CLOUD_PERIOD_NS)
-        self.assertNotIn(receive_ns, [stamp_ns(cloud.header.stamp) for cloud in clouds])
-
-    def test_prefers_uncompressed_point_clouds(self):
-        """Point clouds also recorded uncompressed are converted once, unless their compressed topic is remapped."""
-        topics, messages = self._recording()
-        lidar_topic = "/sensors/lidar_top/points"
-        topics[lidar_topic] = (POINT_CLOUD_TYPE, False)
-        for receive_ns in range(START_NS, START_NS + DURATION_NS + 1, POINT_CLOUD_PERIOD_NS):
-            messages.append((lidar_topic, point_cloud(receive_ns, frame_id="uncompressed"), receive_ns))
-        self._write_recording(topics, sorted(messages, key=lambda message: message[2]))
-
-        adapter = self._adapter()
-        self.assertNotIn(f"{lidar_topic}/cloudini", adapter.input_rosbags[0].output_topics)
-        clouds = self._point_clouds(self._samples(adapter), lidar_topic)
-        self.assertEqual({cloud.header.frame_id for cloud in clouds}, {"uncompressed"})
-        self.assertEqual(len(clouds), DURATION_NS // POINT_CLOUD_PERIOD_NS + 1)
-
-        adapter = self._adapter(topic_remappings=[f"{lidar_topic}/cloudini:=lidar_top/decompressed"])
-        self.assertEqual(adapter.topic_types["lidar_top/decompressed"], POINT_CLOUD_TYPE)
-        self.assertEqual(adapter.topic_types[lidar_topic], POINT_CLOUD_TYPE)
+        adapter = self._adapter(topic_filter=TopicFilter(exclude=["sensors/camera_front/image", "sensors/lidar_top/points"]))
+        self.assertNotIn("/sensors/camera_front/image/compressed", adapter.topic_types)
+        self.assertNotIn("/sensors/lidar_top/points/cloudini", adapter.topic_types)
+        self.assertIn("/sensors/camera_mono/image/compressed", adapter.topic_types)
+        self.assertIn("/sensors/radar_front/points/zstd", adapter.topic_types)
 
 
 class TestConvertedRosbagReplay(CustomRosbagsTestBase):

@@ -4,11 +4,11 @@
 """Adapter generating a dataset from arbitrary rosbags, e.g. recorded with a vehicle or in simulation.
 
 The recorded topics are converted with their names and message types, unless they are remapped, so
-that any message type installed in the environment is supported. Point clouds recorded compressed by
-point_cloud_transport, e.g. on '/lidar/points/cloudini', are converted decompressed on the topic of
-the point clouds, e.g. '/lidar/points', so that the dataset holds raw point clouds like the other
-datasets, see :mod:`point_cloud_decompression`. Messages are grouped into samples
-of a fixed period: a sample holds all messages received within its period, several of the same
+that any message type installed in the environment is supported. Images and point clouds recorded
+compressed, e.g. by image_transport on '/camera/image/compressed' or by point_cloud_transport on
+'/lidar/points/cloudini', are converted as recorded too, as they take a fraction of the size of raw
+ones; the node also publishes them decompressed, see :mod:`compression`. Messages are grouped into
+samples of a fixed period: a sample holds all messages received within its period, several of the same
 topic if it is recorded faster, and is timestamped at the end of its period, so that none of its
 messages is newer than the sample. Each rosbag is split into scenes of a fixed duration, which are
 stored as rosbags like the scenes of any other dataset.
@@ -20,12 +20,6 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import rosbag2_py
-from autonomy_datasets.datasets.custom_rosbags.point_cloud_decompression import (
-    COMPRESSED_POINT_CLOUD_TYPE,
-    point_cloud_decompressor,
-    POINT_CLOUD_TYPE,
-    split_transport_topic,
-)
 from autonomy_datasets.datasets.dataset import add_sample_message, DatasetAdapter
 from autonomy_datasets.datasets.rosbag.rosbag import get_rosbag_root_dir
 from autonomy_datasets.datasets.utils import DatasetLogger, message_class
@@ -76,8 +70,6 @@ class InputRosbag:
     output_topics: Dict[str, str] = field(default_factory=dict)
     #: Message type of each converted recorded topic, as recorded
     topic_types: Dict[str, str] = field(default_factory=dict)
-    #: Transport of each converted recorded topic of compressed point clouds, which are published decompressed
-    point_cloud_transports: Dict[str, str] = field(default_factory=dict)
     #: Converted recorded topics whose publishers were latched, i.e. offered 'transient local' durability
     latched_topics: Set[str] = field(default_factory=set)
     #: Number of messages of each converted recorded topic according to the rosbag's metadata
@@ -147,7 +139,6 @@ class CustomRosbagsAdapter(DatasetAdapter):
         self.input_rosbags: List[InputRosbag] = []
         # recorded topics that are not converted, by the reason they are not
         unsupported_topics: Dict[str, Set[str]] = {}
-        unsupported_transports: Dict[str, Set[str]] = {}
         filtered_topics: Set[str] = set()
         remapped_topics: Set[str] = set()
         for path, name in input_rosbags:
@@ -156,9 +147,7 @@ class CustomRosbagsAdapter(DatasetAdapter):
             except RuntimeError as error:
                 LOGGER.warn(f"Skipping rosbag '{path}', which cannot be opened: {error}")
                 continue
-            rosbag = self._register_rosbag(
-                path, name, metadata, remappings, unsupported_topics, unsupported_transports, filtered_topics
-            )
+            rosbag = self._register_rosbag(path, name, metadata, remappings, unsupported_topics, filtered_topics)
             remapped_topics.update(topic for topic in _recorded_topics(metadata) if topic in remappings)
             if rosbag.output_topics:
                 self.input_rosbags.append(rosbag)
@@ -174,14 +163,6 @@ class CustomRosbagsAdapter(DatasetAdapter):
                 f"{message_type} ({', '.join(sorted(topics))})" for message_type, topics in sorted(unsupported_topics.items())
             )
             LOGGER.warn(f"Not converting recorded topics whose message types are not installed: {'; '.join(unsupported)}")
-        if unsupported_transports:
-            unsupported = (
-                f"{transport} ({', '.join(sorted(topics))})" for transport, topics in sorted(unsupported_transports.items())
-            )
-            LOGGER.warn(
-                "Not converting compressed point clouds whose transport, the last part of their topic name, has no "
-                f"point_cloud_transport plugin installed: {'; '.join(unsupported)}"
-            )
         if not self.input_rosbags:
             raise ValueError(
                 f"None of the recorded topics of the {len(input_rosbags)} rosbag(s) is converted; "
@@ -197,7 +178,6 @@ class CustomRosbagsAdapter(DatasetAdapter):
         metadata: rosbag2_py.BagMetadata,
         remappings: Dict[str, str],
         unsupported_topics: Dict[str, Set[str]],
-        unsupported_transports: Dict[str, Set[str]],
         filtered_topics: Set[str],
     ) -> InputRosbag:
         """Registers the recorded topics of a rosbag that are converted.
@@ -209,8 +189,6 @@ class CustomRosbagsAdapter(DatasetAdapter):
             remappings: Topic each remapped recorded topic is published on.
             unsupported_topics: Recorded topics whose message types are not installed, by their
                 type, extended by the ones of the rosbag.
-            unsupported_transports: Recorded topics of compressed point clouds whose transport has no
-                plugin installed, by their transport, extended by the ones of the rosbag.
             filtered_topics: Topics excluded by the topic filter, extended by the ones of the rosbag.
 
         Returns:
@@ -229,49 +207,24 @@ class CustomRosbagsAdapter(DatasetAdapter):
                 )
             if recorded_topic in _NOT_CONVERTED_TOPICS:
                 continue
-            # compressed point clouds are published decompressed, by default on the topic of their point clouds
-            output_type, default_output_topic, transport = message_type, recorded_topic, None
-            if message_type == COMPRESSED_POINT_CLOUD_TYPE:
-                output_type = POINT_CLOUD_TYPE
-                default_output_topic, transport = split_transport_topic(recorded_topic)
-            output_topic = remappings.get(recorded_topic, default_output_topic)
+            output_topic = remappings.get(recorded_topic, recorded_topic)
             if not self.topic_filter(output_topic):
                 filtered_topics.add(output_topic)
                 continue
             if message_class(message_type) is None:
                 unsupported_topics.setdefault(message_type, set()).add(recorded_topic)
                 continue
-            if transport is not None:
-                # a topic of the top level names no topic of point clouds, e.g. '/cloudini'
-                if transport not in point_cloud_decompressor().transports or not default_output_topic:
-                    unsupported_transports.setdefault(transport, set()).add(recorded_topic)
-                    continue
-                # the point clouds would be published twice, as the uncompressed ones keep their topic
-                uncompressed = recorded_topics.get(default_output_topic)
-                if (
-                    recorded_topic not in remappings
-                    and uncompressed is not None
-                    and uncompressed.topic_metadata.type == POINT_CLOUD_TYPE
-                    and uncompressed.message_count > 0
-                ):
-                    LOGGER.info(
-                        f"Not converting topic '{recorded_topic}' of rosbag '{path}', as its point clouds are also "
-                        f"recorded uncompressed on '{default_output_topic}'"
-                    )
-                    continue
             # the topics of all rosbags are published with the type they were registered with first
             registered_type = self.topic_types.get(output_topic, _RESERVED_TOPIC_TYPES.get(output_topic))
-            if registered_type is not None and registered_type != output_type:
+            if registered_type is not None and registered_type != message_type:
                 LOGGER.warn(
-                    f"Not converting topic '{recorded_topic}' of rosbag '{path}', as its message type '{output_type}' "
+                    f"Not converting topic '{recorded_topic}' of rosbag '{path}', as its message type '{message_type}' "
                     f"differs from the type '{registered_type}' of the topic '{output_topic}' it is published on"
                 )
                 continue
-            self.register_topic(output_topic, output_type)
+            self.register_topic(output_topic, message_type)
             rosbag.output_topics[recorded_topic] = output_topic
             rosbag.topic_types[recorded_topic] = message_type
-            if transport is not None:
-                rosbag.point_cloud_transports[recorded_topic] = transport
             rosbag.message_counts[recorded_topic] = topic_information.message_count
             if _is_latched(topic_metadata):
                 rosbag.latched_topics.add(recorded_topic)
@@ -296,9 +249,6 @@ class CustomRosbagsAdapter(DatasetAdapter):
         topic is repeated in the first sample of every scene.
         """
         message_classes = {topic: message_class(message_type) for topic, message_type in rosbag.topic_types.items()}
-        # number of the recorded point clouds that cannot be decompressed, and the first error, by their topic
-        failed_decompressions: Counter = Counter()
-        decompression_errors: Dict[str, str] = {}
         # static transforms recorded so far by their child frame, which are merged into a single
         # message, as the latched publisher of '/tf_static' only keeps its latest message
         static_transforms: Dict[str, TransformStamped] = {}
@@ -336,24 +286,14 @@ class CustomRosbagsAdapter(DatasetAdapter):
                     sample.setdefault(topic, message)
             return sample
 
-        def deserialize(recorded_topic: str, data: bytes) -> Optional[Any]:
-            """Returns the message of a recorded topic as it is published, or None if its point cloud cannot be decompressed."""
-            transport = rosbag.point_cloud_transports.get(recorded_topic)
-            if transport is None:
-                return deserialize_message(data, message_classes[recorded_topic])
-            try:
-                return point_cloud_decompressor().decompress(transport, data)
-            except ValueError as error:
-                failed_decompressions[recorded_topic] += 1
-                decompression_errors.setdefault(recorded_topic, str(error))
-                return None
+        def deserialize(recorded_topic: str, data: bytes) -> Any:
+            """Returns the message of a recorded topic."""
+            return deserialize_message(data, message_classes[recorded_topic])
 
-        def keep_latched(recorded_topic: str, data: bytes) -> Optional[Any]:
-            """Keeps the state of a latched topic, returning its deserialized message, if any."""
+        def keep_latched(recorded_topic: str, data: bytes) -> Any:
+            """Keeps the state of a latched topic, returning its deserialized message."""
             nonlocal static_transforms_message
             message = deserialize(recorded_topic, data)
-            if message is None:
-                return None
             output_topic = rosbag.output_topics[recorded_topic]
             if output_topic == _TF_STATIC_TOPIC:
                 for transform in message.transforms:
@@ -412,18 +352,13 @@ class CustomRosbagsAdapter(DatasetAdapter):
                 continue
             else:
                 message = deserialize(recorded_topic, data)
-            if not scene_stored and message is not None:
+            if not scene_stored:
                 messages.append((output_topic, message))
         if sample_ns is not None and not scene_stored:
             yield collected_sample()
 
         if skipped_count:
             LOGGER.info(f"Skipped {skipped_count} message(s) of rosbag '{rosbag.path}' recorded before its first clock message")
-        for recorded_topic, failed_count in sorted(failed_decompressions.items()):
-            LOGGER.warn(
-                f"Skipped {failed_count} point cloud(s) of topic '{recorded_topic}' of rosbag '{rosbag.path}' that cannot be "
-                f"decompressed, e.g. as their data is corrupt: {decompression_errors[recorded_topic]}"
-            )
         if clock_ran_backwards:
             LOGGER.warn(
                 f"The clock recorded in rosbag '{rosbag.path}' ran backwards, e.g. as a simulation was reset; "

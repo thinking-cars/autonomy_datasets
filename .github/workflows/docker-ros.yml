@@ -28,6 +28,7 @@ jobs:
           target: dev,run
           base-image: rwthika/ros2:jazzy
           command: ros2 launch autonomy_datasets autonomy_datasets.launch.py
+          enable-recursive-vcs-import: false
           enable-slim: false
           enable-industrial-ci: true
         env:

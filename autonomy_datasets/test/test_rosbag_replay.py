@@ -15,6 +15,7 @@ import re
 import shutil
 import tempfile
 import time
+from unittest import mock
 
 import rosbag2_py
 import yaml
@@ -23,10 +24,26 @@ from autonomy_datasets.autonomy_datasets import DATASET_ADAPTERS
 from autonomy_datasets.datasets.rosbag.rosbag import find_existing_rosbags, get_rosbag_root_dir
 from autonomy_datasets_msgs.msg import ObjectListMetaInfo
 from autonomy_datasets_msgs.srv import RequestSamples
+from custom_rosbag_recordings import (
+    compress_image,
+    compress_point_cloud,
+    DURATION_NS,
+    image,
+    point_cloud,
+    recorded_messages,
+    stamp_ns,
+    START_NS,
+    TOPICS,
+    write_recording,
+)
 from dataset_test_base import DatasetNodeTestBase
 from perception_msgs.msg import EgoData, ObjectList
+from point_cloud_interfaces.msg import CompressedPointCloud2
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message
 from rosgraph_msgs.msg import Clock
+from sensor_msgs.msg import CompressedImage, Image, Imu, PointCloud2
+from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 
 # Timeout for a recording run to generate all samples and close its rosbag.
@@ -51,6 +68,44 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
     ROUNDTRIP_TOPICS: dict = {}
     #: Whether the dataset stores a map next to each rosbag (only datasets that provide one).
     ROUNDTRIP_EXPECTS_MAP: bool = False
+    #: Topics whose first replayed message is checked by :meth:`_assert_replayed`.
+    ROUNDTRIP_CAPTURED_TOPICS: tuple = ()
+    #: Topics whose replayed messages are counted, by their type, see :meth:`_expected_message_count`.
+    ROUNDTRIP_COUNTED_TOPICS: dict = {}
+
+    def _expected_message_count(self, topic, stored_counts):
+        """Return the number of messages replaying all recorded rosbags publishes on a counted topic.
+
+        Args:
+            topic: Counted topic.
+            stored_counts: Number of the messages of each topic stored in the recorded rosbags.
+        """
+        return stored_counts.get(topic, 0)
+
+    def _count_messages(self, topics):
+        """Subscribe to topics, returning the number of messages received on each, which grows as they are received."""
+        counts = dict.fromkeys(topics, 0)
+        # deep enough to hold all replayed messages, so that none is dropped while the test node does not spin
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10_000,
+        )
+
+        def count(topic):
+            def callback(_):
+                counts[topic] += 1
+
+            return callback
+
+        for topic, message_type in topics.items():
+            subscription = self.node.create_subscription(message_type, topic, count(topic), qos)
+            self.addCleanup(self.node.destroy_subscription, subscription)
+        return counts
+
+    def _assert_replayed(self, bag_path, first_messages):
+        """Assert properties of a recorded rosbag and of the first messages replayed from it specific to the dataset."""
 
     def _write_temp_config(self):
         """Write ``ROUNDTRIP_CONFIG`` to a temp file and schedule its removal."""
@@ -234,6 +289,8 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             )
 
         # --- Run 2: replay the recorded rosbag instead of regenerating from raw data. ---
+        # subscribed before the replay starts, so that every replayed message is counted
+        replayed_counts = self._count_messages(self.ROUNDTRIP_COUNTED_TOPICS)
         replay_log = self._temp_log()
         replay_proc = self._launch(
             log_path=replay_log,
@@ -243,7 +300,9 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             publish_samples="true",
             wait_for_ack="true",
         )
-        first_messages = self._assert_topics_published(self.ROUNDTRIP_TOPICS, capture_first=("/clock",))
+        first_messages = self._assert_topics_published(
+            self.ROUNDTRIP_TOPICS, capture_first=("/clock", *self.ROUNDTRIP_CAPTURED_TOPICS)
+        )
 
         # Unlike the recording run, this node keeps running, so its output is only guaranteed to
         # have reached the captured log once the expected line shows up there.
@@ -270,6 +329,22 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             recorded_first_clock,
             msg="First /clock replayed does not match the recorded rosbag",
         )
+        self._assert_replayed(bags[0], first_messages)
+
+        # every stored message is replayed, also if a sample holds more messages of a topic than its publisher queues
+        if replayed_counts:
+            stored_counts = {}
+            for bag_path in bags:
+                for topic in rosbag2_py.MetadataIo().read_metadata(bag_path).topics_with_message_count:
+                    stored_counts[topic.topic_metadata.name] = (
+                        stored_counts.get(topic.topic_metadata.name, 0) + topic.message_count
+                    )
+            expected_counts = {topic: self._expected_message_count(topic, stored_counts) for topic in replayed_counts}
+            finished = self._wait_for_log(replay_proc, replay_log, "Finished publishing all samples", RECORD_TIMEOUT_S)
+            self.assertTrue(finished, msg=f"Replay did not finish in time:\n{self._read(replay_log)}")
+            # the replayed messages have been received, but their callbacks may not have been called yet
+            self._spin_until(lambda: replayed_counts == expected_counts, LOG_FLUSH_TIMEOUT_S)
+            self.assertEqual(replayed_counts, expected_counts, msg="Replay did not publish every stored message")
         self._terminate_launch(replay_proc)
 
         # --- Run 3: replay the recorded rosbags without the raw data of the dataset. ---
@@ -340,3 +415,111 @@ class TestNuscenesRosbagRoundtrip(RosbagRoundtripTestBase):
         "/object_list/camera_01": ObjectList,
         "/object_list/camera_01/meta_info": ObjectListMetaInfo,
     }
+
+
+# a dataset generated from a synthetic recording, which the test writes itself, so that the
+# round-trip of datasets generated from custom rosbags is tested without a mounted dataset
+CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG = """\
+/**/*:
+  ros__parameters:
+    dataset: custom_rosbags
+    dataset_split: test_drive
+    custom_rosbags_sample_period_seconds: 0.1
+    custom_rosbags_rosbag_duration_seconds: 1.0
+    custom_rosbags_topic_remappings: ["/localization/ego_data:=ego_data"]
+"""
+
+
+# topic of the images of the synthetic recording, which are recorded compressed as JPEG by image_transport
+CAMERA_TOPIC = "/sensors/camera/image"
+
+# topic of the point clouds of the synthetic recording, which are recorded compressed by Cloudini at 20 Hz, so
+# that a sample holds two of them, which are large enough for a publisher queueing only one to drop one
+LIDAR_TOPIC = "/sensors/lidar_top/points"
+
+
+class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
+    """Record-then-replay round-trip test for a dataset generated from a custom rosbag."""
+
+    __test__ = True
+    DATASET = "custom_rosbags"
+    ROUNDTRIP_CONFIG = CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG
+    # recorded topics of any message type are published with their recorded names, unless remapped
+    ROUNDTRIP_TOPICS = {
+        "/clock": Clock,
+        "/tf": TFMessage,
+        "/tf_static": TFMessage,
+        "/robot_description": String,
+        "/ego_data": EgoData,
+        "/sensors/imu": Imu,
+        "/sensors/lidar": PointCloud2,
+        # images and point clouds are stored compressed as recorded, and are also published decompressed
+        f"{CAMERA_TOPIC}/compressed": CompressedImage,
+        CAMERA_TOPIC: Image,
+        f"{LIDAR_TOPIC}/cloudini": CompressedPointCloud2,
+        LIDAR_TOPIC: PointCloud2,
+    }
+    ROUNDTRIP_CAPTURED_TOPICS = (CAMERA_TOPIC, LIDAR_TOPIC)
+    # a sample holds 20 IMU messages, more than a publisher queues
+    ROUNDTRIP_COUNTED_TOPICS = {
+        "/sensors/imu": Imu,
+        f"{CAMERA_TOPIC}/compressed": CompressedImage,
+        CAMERA_TOPIC: Image,
+        f"{LIDAR_TOPIC}/cloudini": CompressedPointCloud2,
+        LIDAR_TOPIC: PointCloud2,
+    }
+
+    def setUp(self):
+        """Provide a datasets directory holding a synthetic recording instead of a mounted dataset."""
+        datasets_path = tempfile.mkdtemp(prefix="custom_rosbags_datasets_")
+        self.addCleanup(shutil.rmtree, datasets_path, ignore_errors=True)
+        messages = recorded_messages()
+        for receive_ns in range(START_NS, START_NS + DURATION_NS + 1, 100_000_000):
+            compressed = compress_image(image(receive_ns), receive_ns, ".jpg")
+            if receive_ns == START_NS:
+                # an image that cannot be decompressed, which must not stop the others from being published decompressed
+                compressed.data = b"corrupt"
+            messages.append((f"{CAMERA_TOPIC}/compressed", compressed, receive_ns))
+        for receive_ns in range(START_NS, START_NS + DURATION_NS + 1, 50_000_000):
+            cloud = point_cloud(receive_ns, frame_id="lidar_top", num_points=131_072)
+            messages.append((f"{LIDAR_TOPIC}/cloudini", compress_point_cloud(cloud, "cloudini"), receive_ns))
+        write_recording(
+            os.path.join(datasets_path, self.DATASET, "test_drive", "recording"),
+            messages=sorted(messages, key=lambda message: message[2]),
+            topics={
+                **TOPICS,
+                f"{CAMERA_TOPIC}/compressed": ("sensor_msgs/msg/CompressedImage", False),
+                f"{LIDAR_TOPIC}/cloudini": ("point_cloud_interfaces/msg/CompressedPointCloud2", False),
+            },
+        )
+        with mock.patch.dict(os.environ, {"DATASETS_PATH": datasets_path}):
+            super().setUp()
+
+    def _expected_message_count(self, topic, stored_counts):
+        """Decompressed images and point clouds are published for every stored one, except for the corrupt image."""
+        if topic == CAMERA_TOPIC:
+            return stored_counts[f"{CAMERA_TOPIC}/compressed"] - 1
+        if topic == LIDAR_TOPIC:
+            return stored_counts[f"{LIDAR_TOPIC}/cloudini"]
+        return super()._expected_message_count(topic, stored_counts)
+
+    def _assert_replayed(self, bag_path, first_messages):
+        """The rosbags store the recorded images and point clouds compressed, which are replayed decompressed as well."""
+        stored_types = {
+            topic.topic_metadata.name: topic.topic_metadata.type
+            for topic in rosbag2_py.MetadataIo().read_metadata(bag_path).topics_with_message_count
+        }
+        self.assertEqual(stored_types.get(f"{CAMERA_TOPIC}/compressed"), "sensor_msgs/msg/CompressedImage")
+        self.assertEqual(stored_types.get(f"{LIDAR_TOPIC}/cloudini"), "point_cloud_interfaces/msg/CompressedPointCloud2")
+        self.assertNotIn(CAMERA_TOPIC, stored_types, msg="Decompressed images must not be stored in the rosbags")
+        self.assertNotIn(LIDAR_TOPIC, stored_types, msg="Decompressed point clouds must not be stored in the rosbags")
+        cloud = first_messages.get(LIDAR_TOPIC)
+        self.assertIsNotNone(cloud, msg="No decompressed point cloud received during replay")
+        self.assertEqual((cloud.width, cloud.header.frame_id), (131_072, "lidar_top"))
+        decompressed = first_messages.get(CAMERA_TOPIC)
+        self.assertIsNotNone(decompressed, msg="No decompressed image received during replay")
+        self.assertEqual(
+            (decompressed.encoding, decompressed.width, decompressed.height, decompressed.header.frame_id),
+            ("rgb8", 64, 48, "camera"),
+        )
+        self.assertGreater(stamp_ns(decompressed.header.stamp), START_NS, msg="The corrupt image must not be published")

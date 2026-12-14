@@ -116,8 +116,15 @@ the directory of each rosbag, so that a rosbag directory can be uploaded as it i
 flowchart LR
     NODE("autonomy_datasets")
     SS0:::hidden o--o|~/request_samples| NODE
+    NODE -->|~/samples| P0:::hidden
     classDef hidden display: none;
 ```
+
+#### Published Topics
+
+| Topic | Type | Description |
+| --- | --- | --- |
+| `~/samples` | `std_msgs/msg/String` | atomic packet of each published sample as JSON with `version`, `sample_id`, `scene_id`, `timestamp_ns` and, by topic, the type and the base64-encoded CDR messages of the sample; only published while subscribed and `publish_sample_packets` is true |
 
 #### Service Servers
 
@@ -146,6 +153,7 @@ flowchart LR
 | `replay_only` | `bool` | `false` | whether to only replay existing rosbags, which does not require the raw data of the dataset |
 | `wait_for_ack` | `bool` | `true` | whether to wait for subscriber acknowledgement after publishing |
 | `loop` | `bool` | `false` | restart from the beginning after publishing all samples |
+| `publish_sample_packets` | `bool` | `true` | publish atomic serialized sample packets on '~/samples' alongside the original topics |
 | `map_frame_id` | `string` | `map` | TF frame the Lanelet2 map is anchored to |
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |
@@ -182,15 +190,14 @@ flowchart LR
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
 | `fzi_aura_lanelet2_lane_width` | `float` | `3.5` | assumed lane width in meters used to synthesize the lane boundaries of OpenStreetMap roads |
 | `fzi_aura_overpass_url` | `string` | `https://overpass-api.de/api/interpreter` | Overpass API endpoint the OpenStreetMap roads of the FZI-AURA Lanelet2 maps are fetched from |
+| `custom_rosbags_time_basis` | `string` | `received` | time basis of the sample boundaries and message ages; only 'received', the receive timestamps of the messages, is implemented, as header time requires reordering |
+| `custom_rosbags_sample_trigger` | `string` | `period` | 'period' for samples at fixed boundaries, 'reference_topic' for one sample per received message of custom_rosbags_reference_topic |
+| `custom_rosbags_reference_topic` | `string` | - | published name, after remapping, of the topic whose messages trigger the samples; required by the sample trigger 'reference_topic' |
+| `custom_rosbags_topic_policies` | `string` | - | YAML mapping of 'default' and per-topic rules selecting the messages of a sample, with 'mode' ('all', 'latest' or 'last_n'), positive 'n' and optional nonnegative 'max_age' in seconds |
 | `custom_rosbags_sample_period_seconds` | `float` | `0.1` | period of the samples of the custom rosbags in seconds; the messages received within a period are published as one sample, timestamped at the end of the period |
 | `custom_rosbags_rosbag_duration_seconds` | `float` | `20.0` | duration of each rosbag scene a custom rosbag is split into in seconds; 0.0 converts each custom rosbag into a single scene |
 | `custom_rosbags_use_recorded_clock` | `bool` | `true` | whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. in simulation, by the recorded clock instead of by the receive timestamps of the messages |
 | `custom_rosbags_topic_remappings` | `string[]` | `[]` | remappings of recorded topics of the custom rosbags to the topics they are published on, e.g. '/localization/ego_data:=ego_data' |
-| `custom_rosbags_time_basis` | `string` | `received` | sampling time basis; header-time reordering is not implemented yet |
-| `custom_rosbags_sample_trigger` | `string` | `period` | `period` for fixed boundaries, `reference_topic` for one sample per received reference message |
-| `custom_rosbags_reference_topic` | `string` | empty | published reference topic name after remapping; required for `reference_topic` |
-| `custom_rosbags_topic_policies` | `string` | empty | YAML mapping of `default` and topic-name overrides with `mode` (`all`, `latest`, `last_n`), positive `n` and optional nonnegative `max_age` in seconds |
-| `publish_sample_packets` | `bool` | `true` | publish atomic JSON/CDR packets on `~/samples` alongside original topics while a packet subscriber is connected |
 
 ## Launch Files
 

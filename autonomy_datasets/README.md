@@ -186,6 +186,11 @@ flowchart LR
 | `custom_rosbags_rosbag_duration_seconds` | `float` | `20.0` | duration of each rosbag scene a custom rosbag is split into in seconds; 0.0 converts each custom rosbag into a single scene |
 | `custom_rosbags_use_recorded_clock` | `bool` | `true` | whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. in simulation, by the recorded clock instead of by the receive timestamps of the messages |
 | `custom_rosbags_topic_remappings` | `string[]` | `[]` | remappings of recorded topics of the custom rosbags to the topics they are published on, e.g. '/localization/ego_data:=ego_data' |
+| `custom_rosbags_time_basis` | `string` | `received` | sampling time basis; header-time reordering is not implemented yet |
+| `custom_rosbags_sample_trigger` | `string` | `period` | `period` for fixed boundaries, `reference_topic` for one sample per received reference message |
+| `custom_rosbags_reference_topic` | `string` | empty | published reference topic name after remapping; required for `reference_topic` |
+| `custom_rosbags_topic_policies` | `string` | empty | YAML mapping of `default` and topic-name overrides with `mode` (`all`, `latest`, `last_n`), positive `n` and optional nonnegative `max_age` in seconds |
+| `publish_sample_packets` | `bool` | `true` | publish atomic JSON/CDR packets on `~/samples` alongside original topics while a packet subscriber is connected |
 
 ## Launch Files
 

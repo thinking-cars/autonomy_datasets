@@ -27,7 +27,7 @@ import itertools
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Collection, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 import yaml
 from autonomy_datasets.datasets.utils import DatasetLogger
@@ -60,12 +60,32 @@ PREFETCHED_SIZE = 32 * 1024 * 1024
 # Number of rosbags whose metadata is downloaded in parallel
 METADATA_DOWNLOAD_WORKERS = 16
 
-# The S3 client retries a request that fails, but not the download of the data it responds with,
-# which fails e.g. if the connection breaks off or times out while downloading; such a download is
-# requested again up to this many times in total ...
-DOWNLOAD_ATTEMPTS = 4
-# ... waiting this long before the first retry, and twice as long before each further one
-DOWNLOAD_RETRY_DELAY_S = 1.0
+# A request that fails with an error that may be transient, e.g. as the connection breaks off or
+# times out, including while downloading the data it responds with, is made up to this many times
+# in total ...
+REQUEST_ATTEMPTS = 4
+# ... waiting this long before the first retry, and twice as long before each further one. The S3
+# client does not retry requests itself, as its retries are neither logged nor bounded in time.
+RETRY_DELAY_S = 2.0
+
+# Time to wait for a connection to the S3 server to be established, and for the server to respond
+# or to send more data, before an attempt of a request fails; the S3 client waits for a minute
+# otherwise, which a connection that silently drops its packets lets pass on every attempt
+CONNECT_TIMEOUT_S = 10.0
+READ_TIMEOUT_S = 20.0
+
+# Error codes of the S3 server that a repeated request may not fail with, besides server errors
+_TRANSIENT_ERROR_CODES = {
+    "RequestTimeout",
+    "RequestTimeoutException",
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "RequestLimitExceeded",
+}
+
+_T = TypeVar("_T")
 
 # Length of the record opcode and the record length preceding the content of each MCAP record
 _RECORD_PREFIX_LENGTH = 1 + 8
@@ -129,6 +149,30 @@ def is_transport_error(error: BaseException) -> bool:
     return isinstance(error, (BotoCoreError, HTTPError))
 
 
+def is_retryable_error(error: BaseException) -> bool:
+    """Returns whether a request that failed with an error may succeed if it is made again.
+
+    Unlike e.g. missing credentials or denied access, a connection that cannot be established, times
+    out or breaks off, and a server that fails or throttles requests, may recover.
+
+    Args:
+        error: Error a request or the download of the data it responds with failed with.
+    """
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    try:
+        from botocore.exceptions import ClientError
+        from botocore.exceptions import ConnectionError as BotocoreConnectionError
+        from botocore.exceptions import HTTPClientError, IncompleteReadError
+        from urllib3.exceptions import HTTPError
+    except ImportError:
+        return False
+    if isinstance(error, ClientError):
+        status = (getattr(error, "response", None) or {}).get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        return status >= 500 or status == 429 or _error_code(error) in _TRANSIENT_ERROR_CODES
+    return isinstance(error, (BotocoreConnectionError, HTTPClientError, IncompleteReadError, HTTPError))
+
+
 class S3Storage:
     """Reads objects and object listings of an S3 server."""
 
@@ -159,7 +203,10 @@ class S3Storage:
                 endpoint_url=endpoint_url or None,
                 verify=verify_tls,
                 config=Config(
-                    retries={"max_attempts": 5, "mode": "standard"},
+                    # requests are retried by the storage, see REQUEST_ATTEMPTS
+                    retries={"total_max_attempts": 1, "mode": "standard"},
+                    connect_timeout=CONNECT_TIMEOUT_S,
+                    read_timeout=READ_TIMEOUT_S,
                     max_pool_connections=max(METADATA_DOWNLOAD_WORKERS, PREFETCHED_REQUESTS) + 1,
                 ),
             )
@@ -179,7 +226,7 @@ class S3Storage:
             kwargs = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
             if continuation_token is not None:
                 kwargs["ContinuationToken"] = continuation_token
-            response = self.client.list_objects_v2(**kwargs)
+            response = self._with_retries(f"{uri}'", lambda: self.client.list_objects_v2(**kwargs))
             for common_prefix in response.get("CommonPrefixes", []):
                 subdirectories.append(f"{S3_URI_SCHEME}{bucket}/{common_prefix['Prefix'].rstrip('/')}")
             if not response.get("IsTruncated"):
@@ -218,10 +265,7 @@ class S3Storage:
         return data, size
 
     def _download(self, uri: str, **kwargs) -> Tuple[bytes, Dict[str, Any]]:
-        """Calls ``get_object`` and downloads the data it responds with, retrying failed downloads.
-
-        Only a download that fails with a transport error, see :func:`is_transport_error`, is
-        retried, as the S3 client already retries the requests themselves.
+        """Calls ``get_object`` and downloads the data it responds with, retrying both if they fail.
 
         Returns:
             The data downloaded, and the response it was downloaded with.
@@ -229,22 +273,44 @@ class S3Storage:
         Raises:
             FileNotFoundError: If the object does not exist.
         """
-        attempt = 1
-        delay_s = DOWNLOAD_RETRY_DELAY_S
-        while True:
+
+        def attempt() -> Tuple[bytes, Dict[str, Any]]:
             response = self._get_object(uri, **kwargs)
             body = response["Body"]
             try:
                 return body.read(), response
-            except Exception as error:
+            except Exception:
                 # the connection the data was downloaded with is discarded rather than reused
                 body.close()
-                if attempt >= DOWNLOAD_ATTEMPTS or not is_transport_error(error):
+                raise
+
+        # several byte ranges of an MCAP file are downloaded in parallel, which are told apart in the log
+        return self._with_retries(f"{uri}' ({kwargs['Range']})" if "Range" in kwargs else f"{uri}'", attempt)
+
+    @staticmethod
+    def _with_retries(target: str, attempt: Callable[[], _T]) -> _T:
+        """Makes a request until it succeeds, it fails with an error that is not transient, or all attempts fail.
+
+        Args:
+            target: What the request is made for, logged with its failures after an opening quote,
+                e.g. ``s3://bucket/key' (bytes=0-99)``.
+            attempt: Makes the request once and returns its result.
+        """
+        attempt_number = 1
+        delay_s = RETRY_DELAY_S
+        while True:
+            try:
+                return attempt()
+            except Exception as error:
+                if not is_retryable_error(error):
                     raise
-                attempt += 1
+                if attempt_number >= REQUEST_ATTEMPTS:
+                    LOGGER.error(f"Request for '{target} failed on all {REQUEST_ATTEMPTS} attempts ({error!r})")
+                    raise
+                attempt_number += 1
                 LOGGER.warn(
-                    f"Download of '{uri}' failed ({error!r}), retrying in {delay_s:g} s "
-                    f"(attempt {attempt} of {DOWNLOAD_ATTEMPTS})"
+                    f"Request for '{target} failed ({error!r}), retrying in {delay_s:g} s "
+                    f"(attempt {attempt_number} of {REQUEST_ATTEMPTS})"
                 )
                 time.sleep(delay_s)
                 delay_s *= 2

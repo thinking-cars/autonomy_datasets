@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from typing import Optional
 
+from autonomy_datasets.datasets.rosbag import s3
 from autonomy_datasets.datasets.rosbag.rosbag import (
     create_rosbag_writer,
     find_existing_rosbags,
@@ -23,7 +24,14 @@ from autonomy_datasets.datasets.rosbag.rosbag import (
     RosbagReplayAdapter,
     write_rosbag_map,
 )
-from autonomy_datasets.datasets.rosbag.s3 import is_transport_error, join_s3_uri, S3McapReader, S3Storage, split_s3_uri
+from autonomy_datasets.datasets.rosbag.s3 import (
+    is_retryable_error,
+    is_transport_error,
+    join_s3_uri,
+    S3McapReader,
+    S3Storage,
+    split_s3_uri,
+)
 from botocore import exceptions as botocore_exceptions
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
@@ -88,16 +96,25 @@ class FakeS3Client:
         self.served_bytes: list[int] = []
         #: Error every request for object data fails with once it is set, e.g. a broken connection
         self.error: Optional[Exception] = None
+        #: Errors the next requests fail with, one per request; None lets one succeed
+        self.request_errors: list[Optional[Exception]] = []
         #: Errors the downloads of the next responses fail with, one per response; None lets one succeed
         self.download_errors: list[Optional[Exception]] = []
         #: Number of requests for object data
         self.request_count = 0
+
+    def _fail_request(self):
+        """Raise the error the next request fails with, if any."""
+        request_error = self.request_errors.pop(0) if self.request_errors else None
+        if request_error is not None:
+            raise request_error
 
     def _path(self, bucket: str, key: str) -> str:
         return os.path.join(self.root_dir, bucket, key)
 
     def list_objects_v2(self, Bucket, Prefix="", Delimiter=None, ContinuationToken=None):
         """Return a page of the keys and common prefixes below Prefix, like the S3 API does."""
+        self._fail_request()
         bucket_dir = os.path.join(self.root_dir, Bucket)
         keys = sorted(
             os.path.relpath(os.path.join(directory, name), bucket_dir)
@@ -130,6 +147,7 @@ class FakeS3Client:
         self.request_count += 1
         if self.error is not None:
             raise self.error
+        self._fail_request()
         download_error = self.download_errors.pop(0) if self.download_errors else None
         if download_error is not None:
             return {"Body": FailingBody(download_error)}
@@ -173,6 +191,10 @@ class RosbagS3TestBase(unittest.TestCase):
 
     def setUp(self):
         """Create a local dataset directory and the S3 storage of a fake bucket to upload its rosbags to."""
+        # failing requests are retried without waiting
+        original_delay_s = s3.RETRY_DELAY_S
+        s3.RETRY_DELAY_S = 0.0
+        self.addCleanup(setattr, s3, "RETRY_DELAY_S", original_delay_s)
         self.tmp_dir = tempfile.mkdtemp(prefix="rosbag_s3_")
         self.addCleanup(shutil.rmtree, self.tmp_dir)
         self.dataset_path = os.path.join(self.tmp_dir, "local", DATASET)
@@ -260,8 +282,6 @@ class TestRosbagS3Streaming(RosbagS3TestBase):
         self.upload()
         mcap_name = f"{os.path.basename(bag_path)}_0.mcap"
         uri = join_s3_uri(find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)[0], mcap_name)
-        from autonomy_datasets.datasets.rosbag import s3
-
         original_size = s3.SUMMARY_READ_SIZE
         s3.SUMMARY_READ_SIZE = 64
         self.addCleanup(setattr, s3, "SUMMARY_READ_SIZE", original_size)
@@ -301,7 +321,10 @@ def transport_errors() -> dict[str, Exception]:
         "read timeout": botocore_exceptions.ReadTimeoutError(endpoint_url=endpoint_url),
         "connection broken off": botocore_exceptions.ResponseStreamingError(error="Connection broken"),
         "incomplete download": botocore_exceptions.IncompleteReadError(actual_bytes=10, expected_bytes=20),
-        "server error": botocore_exceptions.ClientError({"Error": {"Code": "SlowDown"}}, "GetObject"),
+        "server error": botocore_exceptions.ClientError(
+            {"Error": {"Code": "InternalError"}, "ResponseMetadata": {"HTTPStatusCode": 500}}, "GetObject"
+        ),
+        "throttling": botocore_exceptions.ClientError({"Error": {"Code": "SlowDown"}}, "GetObject"),
         "access denied": botocore_exceptions.ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"),
         "socket error": ConnectionResetError("Connection reset by peer"),
     }
@@ -380,58 +403,80 @@ class TestTransportErrors(RosbagS3TestBase):
         self.assertEqual(scene_ids.count("scene-0002"), NUM_SAMPLES)
 
 
-class TestDownloadRetries(RosbagS3TestBase):
-    """A download that fails, e.g. as the connection breaks off, is retried, as the S3 client only retries requests."""
+class TestRequestRetries(RosbagS3TestBase):
+    """A request that fails transiently, e.g. as the connection breaks off, is retried a few times, each one logged.
+
+    The S3 client does not retry requests itself, so that the attempts are bounded and logged alike.
+    """
 
     def setUp(self):
-        """Retry without waiting, and store a rosbag in S3."""
+        """Store a rosbag in S3."""
         super().setUp()
-        from autonomy_datasets.datasets.rosbag import s3
-
-        original_delay_s = s3.DOWNLOAD_RETRY_DELAY_S
-        s3.DOWNLOAD_RETRY_DELAY_S = 0.0
-        self.addCleanup(setattr, s3, "DOWNLOAD_RETRY_DELAY_S", original_delay_s)
-        self.attempts = s3.DOWNLOAD_ATTEMPTS
         self.bag_path = self.write_rosbag(1, with_map=True)
         self.upload()
         self.s3_bags = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)
         self.metadata_uri = join_s3_uri(self.s3_bags[0], "metadata.yaml")
 
-    def test_replay_survives_failing_downloads(self):
-        """Downloads failing fewer times than attempted are retried, so that the replay is complete."""
+    def test_tells_transient_errors_from_lasting_ones(self):
+        """Errors of the connection and of an overloaded server are retried, errors a retry fails with alike are not."""
+        for name, error in transport_errors().items():
+            with self.subTest(name):
+                self.assertEqual(is_retryable_error(error), name != "access denied")
+        for error in (
+            botocore_exceptions.NoCredentialsError(),
+            botocore_exceptions.ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject"),
+            FileNotFoundError("'s3://bucket/key' does not exist"),
+            ValueError("chunk index does not point to a chunk"),
+        ):
+            with self.subTest(repr(error)):
+                self.assertFalse(is_retryable_error(error))
+
+    def test_replay_survives_failing_requests_and_downloads(self):
+        """Requests and downloads failing fewer times than attempted are retried, so that the replay is complete."""
         adapter = RosbagReplayAdapter(self.s3_bags, dict.fromkeys(TOPICS), storage=self.storage)
-        # the first download of the map's metadata and contents, the summary of the MCAP file and its
-        # chunks each fail once, and the download of the map's metadata fails on all but the last attempt
-        errors = iter(transport_errors().values())
-        self.client.download_errors = [next(errors) for _ in range(self.attempts - 1)] + [None]
-        for _ in range(3):
-            self.client.download_errors += [next(errors), None]
+        errors = [error for name, error in transport_errors().items() if name != "access denied"]
+        # the request for the map's metadata fails on all but the last attempt; the map's contents and
+        # the chunks of the MCAP file each fail once in the request and once in the download
+        self.client.request_errors = errors[: s3.REQUEST_ATTEMPTS - 1] + [None]
+        self.client.request_errors += [errors[3], None, None, None, errors[4], None]
+        self.client.download_errors = [None, errors[5], None, None, errors[6], None]
         s3_samples = [sample for _, sample in adapter.generate_samples()]
+        self.assertEqual(self.client.request_errors, [])
         self.assertEqual(self.client.download_errors, [])
         self.assertEqual(s3_samples, self.replay([self.bag_path], set(TOPICS)))
         self.assertEqual(s3_samples[0]["map_contents"], "<osm/>")
 
-    def test_download_failing_on_every_attempt_raises(self):
-        """A download that fails on every attempt raises the error of the last one."""
-        errors = list(transport_errors().values())[: self.attempts]
-        self.client.download_errors = list(errors)
-        with self.assertRaises(type(errors[-1])):
-            self.storage.read(self.metadata_uri)
-        self.assertEqual(self.client.request_count, self.attempts)
+    def test_request_failing_on_every_attempt_raises(self):
+        """A request that fails on every attempt, failing in the request or in the download, raises the last error."""
+        for failure in ("request", "download"):
+            with self.subTest(failure):
+                self.client.request_count = 0
+                errors = transport_errors()
+                errors = [errors["connection refused"], errors["read timeout"]] * s3.REQUEST_ATTEMPTS
+                setattr(self.client, f"{failure}_errors", errors[: s3.REQUEST_ATTEMPTS])
+                with self.assertRaises(type(errors[s3.REQUEST_ATTEMPTS - 1])):
+                    self.storage.read(self.metadata_uri)
+                self.assertEqual(self.client.request_count, s3.REQUEST_ATTEMPTS)
 
-    def test_failing_requests_are_not_retried_again(self):
-        """Requests that fail are retried by the S3 client already, and downloads failing otherwise are not retried."""
-        self.client.error = transport_errors()["connection refused"]
-        with self.assertRaises(type(self.client.error)):
-            self.storage.read(self.metadata_uri)
-        self.assertEqual(self.client.request_count, 1)
+    def test_lasting_errors_are_not_retried(self):
+        """Errors a repeated request fails with alike raise at once."""
+        for error in (
+            transport_errors()["access denied"],
+            botocore_exceptions.NoCredentialsError(),
+            ValueError("not an error of the connection"),
+        ):
+            with self.subTest(repr(error)):
+                self.client.request_count = 0
+                self.client.request_errors = [error]
+                with self.assertRaises(type(error)):
+                    self.storage.read(self.metadata_uri)
+                self.assertEqual(self.client.request_count, 1)
 
-        self.client.error = None
-        self.client.request_count = 0
-        self.client.download_errors = [ValueError("not an error of the connection")]
-        with self.assertRaises(ValueError):
-            self.storage.read(self.metadata_uri)
-        self.assertEqual(self.client.request_count, 1)
+    def test_listing_is_retried(self):
+        """Listing the rosbags survives a failing request, like downloading them does."""
+        self.client.request_errors = [transport_errors()["connection refused"]]
+        self.assertEqual(find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage), self.s3_bags)
+        self.assertEqual(self.client.request_errors, [])
 
 
 class TestRosbagMaps(RosbagS3TestBase):
@@ -497,6 +542,13 @@ class TestS3Verification(unittest.TestCase):
     def test_verifies_the_certificate_by_default(self):
         """A certificate that does not verify fails the connection."""
         self.assertIs(self._client_options()["verify"], True)
+
+    def test_client_fails_requests_promptly_without_retrying_them(self):
+        """The storage retries and logs failing requests, which the S3 client would wait for minutes on unlogged."""
+        config = self._client_options()["config"]
+        self.assertEqual(config.retries["total_max_attempts"], 1)
+        self.assertEqual(config.connect_timeout, s3.CONNECT_TIMEOUT_S)
+        self.assertEqual(config.read_timeout, s3.READ_TIMEOUT_S)
 
     def test_accepts_any_certificate_if_turned_off(self):
         """E.g. a self-signed one."""

@@ -78,10 +78,11 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=nuscenes data
   replay_scenes:=fcbccedd61424f1b85dcbf8f897f9754,325cef682f064c55a255f2625c533b75
 ```
 
-Requests to the S3 server that fail, and downloads that break off or time out, are retried a few
-times with increasing delays. A connection that still fails stops the replay and answers a pending
-sample request as failed, rather than skipping the rosbags that cannot be streamed as if they were
-corrupted.
+A request to the S3 server that fails transiently, e.g. as the connection is refused, breaks off, or
+does not respond within 20 s, is retried up to 3 times, after 2, 4 and 8 s, and each retry is logged
+as a warning. A request that fails on all attempts stops the replay, about a minute and a half after
+the connection broke off at most, and answers a pending sample request as failed, rather than
+skipping the rosbags that cannot be streamed as if they were corrupted.
 
 The TLS certificate of the S3 server is verified. For a server whose certificate does not verify,
 e.g. a self-signed one, either trust its certificate authority with the environment variable

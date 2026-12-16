@@ -2,8 +2,6 @@
 # Copyright Institute for Automotive Engineering (ika), RWTH Aachen University
 # SPDX-License-Identifier: Apache-2.0
 
-import hashlib
-import json
 import os
 import shutil
 import threading
@@ -663,12 +661,6 @@ class AutonomyDatasets(Node):
             pass
 
         self.declare_map_parameters()
-
-        # A different selection must never silently replay bags made with another policy.
-        if self.dataset == "custom_rosbags":
-            signature = json.dumps(self.generation_parameters, sort_keys=True, default=list)
-            self.dataset_version += "-" + hashlib.sha256(signature.encode()).hexdigest()[:12]
-            self.bag_root_dir = get_rosbag_root_dir(self.rosbag_dataset_path, self.dataset_version)
 
         self.setup()
 
@@ -1359,6 +1351,10 @@ class AutonomyDatasets(Node):
                 self.get_logger().info(
                     f"Found {len(existing_bags)} existing rosbag(s), replaying instead of generating new samples"
                 )
+                # the stored rosbags are replayed as they are, also if the generation parameters changed since
+                if not self.replay_only:
+                    for warning in generation_parameter_warnings(existing_bags, self.generation_parameters):
+                        self.get_logger().warn(warning)
                 self.write_rosbag = False
                 dataset_handler = RosbagReplayAdapter(
                     rosbag_paths=existing_bags,

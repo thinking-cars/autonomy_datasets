@@ -598,12 +598,13 @@ _UNSET_PARAMETER = "<unset>"
 def generation_parameter_warnings(existing_bags: list[str], generation_parameters: dict[str, Any]) -> list[str]:
     """Returns warnings about local rosbags that were generated with other parameters than the given ones.
 
-    Continuing the rosbag generation with other parameters, e.g. another topic filter or image
-    scale, makes the new rosbags differ from the stored ones, while all of them are replayed alike.
+    Replaying stored rosbags after changing the parameters, e.g. another topic filter or image scale, replays samples
+    generated with the old ones, and continuing the rosbag generation makes the new rosbags differ from the stored ones,
+    while all of them are replayed alike.
 
     Args:
         existing_bags: Paths of the local rosbag directories.
-        generation_parameters: Parameters the next rosbags are generated with.
+        generation_parameters: Parameters the rosbags are generated with now.
     """
 
     def normalized(parameters: dict[str, Any]) -> dict[str, str]:
@@ -640,14 +641,15 @@ def generation_parameter_warnings(existing_bags: list[str], generation_parameter
             for name in sorted(stored_values)
         )
         warnings.append(
-            f"{differing_count} of {len(existing_bags)} stored rosbag(s) were generated with other parameters, so that "
-            f"the rosbags generated now differ from them: {differences}; regenerate all rosbags with "
-            "'overwrite_rosbag:=true' to replay rosbags generated alike"
+            f"{differing_count} of {len(existing_bags)} stored rosbag(s) were generated with other parameters than the "
+            f"current ones: {differences}; regenerate all rosbags with 'overwrite_rosbag:=true' to replay rosbags "
+            "generated with the current parameters"
         )
     if unknown_count:
         warnings.append(
             f"{unknown_count} of {len(existing_bags)} stored rosbag(s) do not hold the parameters they were generated "
-            "with, as an older version of the node generated them, so that they may differ from the rosbags generated now"
+            "with, as an older version of the node generated them, so that they may differ from rosbags generated with "
+            "the current parameters"
         )
     return warnings
 

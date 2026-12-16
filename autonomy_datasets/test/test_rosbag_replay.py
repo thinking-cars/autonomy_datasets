@@ -12,7 +12,6 @@ scene only, and fail rather than replay a subset of the selected scenes if one h
 """
 
 import collections
-import glob
 import os
 import re
 import shutil
@@ -583,19 +582,6 @@ class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
         f"{LIDAR_TOPIC}/cloudini": CompressedPointCloud2,
         LIDAR_TOPIC: PointCloud2,
     }
-
-    @property
-    def _dataset_version(self):
-        """Return the version suffixed by the hash of the generation parameters, below which the node stores the rosbags.
-
-        As the samples of a custom rosbag depend on the sampling parameters, the node stores its rosbags below
-        '<version>-<hash>', so that rosbags generated with other parameters are never replayed. The temporary datasets
-        directory of each test holds the rosbags of its own runs only; before the first run, the plain version is returned.
-        """
-        version = super()._dataset_version
-        versions = glob.glob(os.path.join(get_rosbag_root_dir(self._dataset_path), glob.escape(version) + "-*"))
-        self.assertLessEqual(len(versions), 1, msg=f"Rosbags of several generation parameters: {versions}")
-        return os.path.basename(versions[0]) if versions else version
 
     def setUp(self):
         """Provide a datasets directory holding a synthetic recording instead of a mounted dataset."""

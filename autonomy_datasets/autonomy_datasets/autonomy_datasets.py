@@ -2,7 +2,6 @@
 # Copyright Institute for Automotive Engineering (ika), RWTH Aachen University
 # SPDX-License-Identifier: Apache-2.0
 
-import base64
 import hashlib
 import json
 import os
@@ -14,6 +13,7 @@ from typing import Any, Callable, cast, Optional, Union
 import rclpy
 import rclpy.exceptions
 from ament_index_python import get_package_share_directory
+from autonomy_datasets_msgs.msg import SampleInfo
 from autonomy_datasets_msgs.srv import RequestSamples
 from rcl_interfaces.msg import FloatingPointRange, IntegerRange, ParameterDescriptor, SetParametersResult
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -22,7 +22,7 @@ from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, Duration, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import serialize_message
-from std_msgs.msg import String
+from std_msgs.msg import Header
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 from .datasets.compression import decompression
@@ -107,7 +107,6 @@ PARAMETERS_NOT_CHANGING_SAMPLES = frozenset(
         "zod_download_url",
         "fzi_aura_auto_download",
         "map_contents",
-        "publish_sample_packets",
     }
 )
 
@@ -673,15 +672,6 @@ class AutonomyDatasets(Node):
             self.dataset_version += "-" + hashlib.sha256(signature.encode()).hexdigest()[:12]
             self.bag_root_dir = get_rosbag_root_dir(self.rosbag_dataset_path, self.dataset_version)
 
-        self.publish_sample_packets = self.declare_and_load_parameter(
-            name="publish_sample_packets",
-            param_type=rclpy.Parameter.Type.BOOL,
-            description="publish atomic serialized sample packets on '~/samples' alongside the original topics",
-            default=True,
-            add_to_auto_reconfigurable_params=False,
-            read_only=True,
-        )
-
         self.setup()
 
     def declare_and_load_parameter(
@@ -874,7 +864,7 @@ class AutonomyDatasets(Node):
         # and populated with dataset-specific publishers in publish_data()
         self.tf_static_broadcaster = StaticTransformBroadcaster(self)
         self.tf_broadcaster = TransformBroadcaster(self)
-        self.sample_packet_publisher = self.create_publisher(String, "~/samples", 10) if self.publish_sample_packets else None
+        self.sample_info_publisher = self.create_publisher(SampleInfo, "~/sample_info", 10)
         # '/clock' is always published, as samples are identified by its timestamp
         self.data_publishers: dict[str, Optional[Publisher]] = {"/clock": None}
         for topic in ("/tf_static", "/tf"):
@@ -1463,9 +1453,7 @@ class AutonomyDatasets(Node):
                     if connection_snapshot_key != last_connection_snapshot:
                         self._log_publisher_connection_overview()
                         last_connection_snapshot = connection_snapshot_key
-                    if all_connected or (
-                        self.sample_packet_publisher is not None and self.sample_packet_publisher.get_subscription_count() > 0
-                    ):
+                    if all_connected:
                         break
                     time.sleep(1.0)
 
@@ -1524,45 +1512,26 @@ class AutonomyDatasets(Node):
                                     current_clock_ns,
                                 )
 
-                    if (
-                        self.sample_packet_publisher is not None
-                        and self.publish_samples
-                        and publish_sample
-                        and self.sample_packet_publisher.get_subscription_count() > 0
-                    ):
-                        packet = {
-                            "version": 1,
-                            "sample_id": sample_id,
-                            "scene_id": sample["scene_id"],
-                            "timestamp_ns": current_clock_ns,
-                            "topics": {
-                                publisher.topic_name: {
-                                    "type": self.rosbag_topics[topic],
-                                    "messages": [
-                                        base64.b64encode(serialize_message(msg)).decode("ascii")
-                                        for msg in sample_messages(sample, topic)
-                                    ],
-                                }
-                                for topic, publisher in self.data_publishers.items()
-                            },
-                        }
-                        self.sample_packet_publisher.publish(String(data=json.dumps(packet, separators=(",", ":"))))
-                        if self.wait_for_ack:
-                            while not self.sample_packet_publisher.wait_for_all_acked(Duration(seconds=1.0)):
-                                if not rclpy.ok():
-                                    break
+                    # lists the messages of the sample after publishing them, so that subscribers can assign the
+                    # messages they receive to the sample by their topic and header
+                    if self.publish_samples and publish_sample:
+                        sample_info = SampleInfo(sample_id=sample_id, scene_id=sample["scene_id"])
+                        sample_info.header.stamp = sample["/clock"].clock
+                        for topic, publisher in self.data_publishers.items():
+                            for msg in sample_messages(sample, topic):
+                                sample_info.topics.append(publisher.topic_name)
+                                sample_info.headers.append(msg.header if hasattr(msg, "header") else Header())
+                        self.sample_info_publisher.publish(sample_info)
 
                     if self.wait_for_ack and self.publish_samples and publish_sample:
                         self.get_logger().debug("Waiting for all subscribers to acknowledge receipt of message...")
+                        publishers = [publisher for topic in self.data_publishers for publisher in self._publishers_of(topic)]
                         all_acknowledged = False
                         while not all_acknowledged:
                             all_acknowledged = True
-                            for topic in self.data_publishers:
-                                for publisher in self._publishers_of(topic):
-                                    if publisher.get_subscription_count() > 0:
-                                        all_acknowledged = all_acknowledged and publisher.wait_for_all_acked(
-                                            Duration(seconds=1.0)
-                                        )
+                            for publisher in [*publishers, self.sample_info_publisher]:
+                                if publisher.get_subscription_count() > 0:
+                                    all_acknowledged = all_acknowledged and publisher.wait_for_all_acked(Duration(seconds=1.0))
                         self.get_logger().debug("All subscribers acknowledged receipt of message")
 
                     # reported after the acknowledgement, so that a request is only answered once

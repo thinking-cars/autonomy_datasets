@@ -11,6 +11,7 @@ matches what was recorded. Two further runs (``replay_scenes``) replay the rosba
 scene only, and fail rather than replay a subset of the selected scenes if one has no rosbag.
 """
 
+import collections
 import glob
 import os
 import re
@@ -24,7 +25,7 @@ import yaml
 from ament_index_python import get_package_share_directory
 from autonomy_datasets.autonomy_datasets import DATASET_ADAPTERS
 from autonomy_datasets.datasets.rosbag.rosbag import find_existing_rosbags, get_rosbag_root_dir
-from autonomy_datasets_msgs.msg import ObjectListMetaInfo
+from autonomy_datasets_msgs.msg import ObjectListMetaInfo, SampleInfo
 from autonomy_datasets_msgs.srv import RequestSamples
 from custom_rosbag_recordings import (
     compress_image,
@@ -38,7 +39,7 @@ from custom_rosbag_recordings import (
     TOPICS,
     write_recording,
 )
-from dataset_test_base import DatasetNodeTestBase
+from dataset_test_base import SAMPLE_INFO_TOPIC, DatasetNodeTestBase
 from mcap.reader import make_reader
 from perception_msgs.msg import EgoData, ObjectList
 from point_cloud_interfaces.msg import CompressedPointCloud2
@@ -54,6 +55,15 @@ RECORD_TIMEOUT_S = 300.0
 
 # Timeout for a log line of a node that is still running to reach its captured log file.
 LOG_FLUSH_TIMEOUT_S = 30.0
+
+# QoS of the subscriptions to replayed topics, deep enough to hold all replayed messages, so that none is dropped
+# while the test node does not spin.
+REPLAY_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.VOLATILE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10_000,
+)
 
 # Color escape sequences the ROS console logger wraps its output in.
 ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
@@ -88,13 +98,6 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
     def _count_messages(self, topics):
         """Subscribe to topics, returning the number of messages received on each, which grows as they are received."""
         counts = dict.fromkeys(topics, 0)
-        # deep enough to hold all replayed messages, so that none is dropped while the test node does not spin
-        qos = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.VOLATILE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10_000,
-        )
 
         def count(topic):
             def callback(_):
@@ -103,9 +106,16 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             return callback
 
         for topic, message_type in topics.items():
-            subscription = self.node.create_subscription(message_type, topic, count(topic), qos)
+            subscription = self.node.create_subscription(message_type, topic, count(topic), REPLAY_QOS)
             self.addCleanup(self.node.destroy_subscription, subscription)
         return counts
+
+    def _collect_sample_infos(self):
+        """Subscribe to the sample info, returning the received sample infos, which grow as they are received."""
+        sample_infos = []
+        subscription = self.node.create_subscription(SampleInfo, SAMPLE_INFO_TOPIC, sample_infos.append, REPLAY_QOS)
+        self.addCleanup(self.node.destroy_subscription, subscription)
+        return sample_infos
 
     def _assert_replayed(self, bag_path, first_messages):
         """Assert properties of a recorded rosbag and of the first messages replayed from it specific to the dataset."""
@@ -294,6 +304,7 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         # --- Run 2: replay the recorded rosbag instead of regenerating from raw data. ---
         # subscribed before the replay starts, so that every replayed message is counted
         replayed_counts = self._count_messages(self.ROUNDTRIP_COUNTED_TOPICS)
+        sample_infos = self._collect_sample_infos()
         replay_log = self._temp_log()
         replay_proc = self._launch(
             log_path=replay_log,
@@ -348,6 +359,17 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             # the replayed messages have been received, but their callbacks may not have been called yet
             self._spin_until(lambda: replayed_counts == expected_counts, LOG_FLUSH_TIMEOUT_S)
             self.assertEqual(replayed_counts, expected_counts, msg="Replay did not publish every stored message")
+            # one sample info per replayed sample, listing every stored message with its header
+            num_samples = stored_counts["/clock"]
+            self._spin_until(lambda: len(sample_infos) == num_samples, LOG_FLUSH_TIMEOUT_S)
+            self.assertEqual([info.sample_id for info in sample_infos], list(range(num_samples)))
+            self.assertTrue(all(len(info.headers) == len(info.topics) for info in sample_infos))
+            self.assertEqual(
+                collections.Counter(topic for info in sample_infos for topic in info.topics),
+                # the sample infos list the topics by their resolved names, also those stored relative
+                collections.Counter({"/" + topic.lstrip("/"): count for topic, count in stored_counts.items()}),
+                msg="Sample infos do not list every replayed message",
+            )
         self._terminate_launch(replay_proc)
 
         # --- Run 3: replay the recorded rosbags without the raw data of the dataset. ---

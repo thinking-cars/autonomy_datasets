@@ -2,6 +2,9 @@
 # Copyright Institute for Automotive Engineering (ika), RWTH Aachen University
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import hashlib
+import json
 import os
 import shutil
 import threading
@@ -19,6 +22,7 @@ from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, Duration, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import serialize_message
+from std_msgs.msg import String
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 from .datasets.compression import decompression
@@ -103,6 +107,7 @@ PARAMETERS_NOT_CHANGING_SAMPLES = frozenset(
         "zod_download_url",
         "fzi_aura_auto_download",
         "map_contents",
+        "publish_sample_packets",
     }
 )
 
@@ -587,6 +592,42 @@ class AutonomyDatasets(Node):
                 default="https://overpass-api.de/api/interpreter",
             )
         elif self.dataset == "custom_rosbags":
+            self.custom_rosbags_time_basis = self.declare_and_load_parameter(
+                name="custom_rosbags_time_basis",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="time basis of the sample boundaries and message ages; only 'received', the receive "
+                "timestamps of the messages, is implemented, as header time requires reordering",
+                default="received",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
+            self.custom_rosbags_sample_trigger = self.declare_and_load_parameter(
+                name="custom_rosbags_sample_trigger",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="'period' for samples at fixed boundaries, 'reference_topic' for one sample per received "
+                "message of custom_rosbags_reference_topic",
+                default="period",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
+            self.custom_rosbags_reference_topic = self.declare_and_load_parameter(
+                name="custom_rosbags_reference_topic",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="published name, after remapping, of the topic whose messages trigger the samples; "
+                "required by the sample trigger 'reference_topic'",
+                default="",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
+            self.custom_rosbags_topic_policies = self.declare_and_load_parameter(
+                name="custom_rosbags_topic_policies",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="YAML mapping of 'default' and per-topic rules selecting the messages of a sample, with "
+                "'mode' ('all', 'latest' or 'last_n'), positive 'n' and optional nonnegative 'max_age' in seconds",
+                default="",
+                read_only=True,
+                add_to_auto_reconfigurable_params=False,
+            )
             self.custom_rosbags_sample_period_seconds = self.declare_and_load_parameter(
                 name="custom_rosbags_sample_period_seconds",
                 param_type=rclpy.Parameter.Type.DOUBLE,
@@ -623,6 +664,21 @@ class AutonomyDatasets(Node):
             pass
 
         self.declare_map_parameters()
+
+        # A different selection must never silently replay bags made with another policy.
+        if self.dataset == "custom_rosbags":
+            signature = json.dumps(self.generation_parameters, sort_keys=True, default=list)
+            self.dataset_version += "-" + hashlib.sha256(signature.encode()).hexdigest()[:12]
+            self.bag_root_dir = get_rosbag_root_dir(self.rosbag_dataset_path, self.dataset_version)
+
+        self.publish_sample_packets = self.declare_and_load_parameter(
+            name="publish_sample_packets",
+            param_type=rclpy.Parameter.Type.BOOL,
+            description="publish atomic serialized sample packets on '~/samples' alongside the original topics",
+            default=True,
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+        )
 
         self.setup()
 
@@ -816,6 +872,7 @@ class AutonomyDatasets(Node):
         # and populated with dataset-specific publishers in publish_data()
         self.tf_static_broadcaster = StaticTransformBroadcaster(self)
         self.tf_broadcaster = TransformBroadcaster(self)
+        self.sample_packet_publisher = self.create_publisher(String, "~/samples", 10) if self.publish_sample_packets else None
         # '/clock' is always published, as samples are identified by its timestamp
         self.data_publishers: dict[str, Optional[Publisher]] = {"/clock": None}
         for topic in ("/tf_static", "/tf"):
@@ -1216,6 +1273,10 @@ class AutonomyDatasets(Node):
                 rosbag_duration_seconds=self.custom_rosbags_rosbag_duration_seconds,
                 use_recorded_clock=self.custom_rosbags_use_recorded_clock,
                 topic_remappings=self.custom_rosbags_topic_remappings,
+                time_basis=self.custom_rosbags_time_basis,
+                sample_trigger=self.custom_rosbags_sample_trigger,
+                reference_topic=self.custom_rosbags_reference_topic,
+                topic_policy_config=self.custom_rosbags_topic_policies,
                 stored_scene_ids=stored_scene_ids,
             )
         else:
@@ -1227,7 +1288,6 @@ class AutonomyDatasets(Node):
 
         publishing = True
         while publishing:
-
             # Check for existing rosbags of the current dataset version
             existing_bags = find_existing_rosbags(
                 self.rosbag_dataset_path,
@@ -1395,7 +1455,9 @@ class AutonomyDatasets(Node):
                     if connection_snapshot_key != last_connection_snapshot:
                         self._log_publisher_connection_overview()
                         last_connection_snapshot = connection_snapshot_key
-                    if all_connected:
+                    if all_connected or (
+                        self.sample_packet_publisher is not None and self.sample_packet_publisher.get_subscription_count() > 0
+                    ):
                         break
                     time.sleep(1.0)
 
@@ -1453,6 +1515,34 @@ class AutonomyDatasets(Node):
                                     cast(Any, serialize_message(msg)),
                                     current_clock_ns,
                                 )
+
+                    if (
+                        self.sample_packet_publisher is not None
+                        and self.publish_samples
+                        and publish_sample
+                        and self.sample_packet_publisher.get_subscription_count() > 0
+                    ):
+                        packet = {
+                            "version": 1,
+                            "sample_id": sample_id,
+                            "scene_id": sample["scene_id"],
+                            "timestamp_ns": current_clock_ns,
+                            "topics": {
+                                publisher.topic_name: {
+                                    "type": self.rosbag_topics[topic],
+                                    "messages": [
+                                        base64.b64encode(serialize_message(msg)).decode("ascii")
+                                        for msg in sample_messages(sample, topic)
+                                    ],
+                                }
+                                for topic, publisher in self.data_publishers.items()
+                            },
+                        }
+                        self.sample_packet_publisher.publish(String(data=json.dumps(packet, separators=(",", ":"))))
+                        if self.wait_for_ack:
+                            while not self.sample_packet_publisher.wait_for_all_acked(Duration(seconds=1.0)):
+                                if not rclpy.ok():
+                                    break
 
                     if self.wait_for_ack and self.publish_samples and publish_sample:
                         self.get_logger().debug("Waiting for all subscribers to acknowledge receipt of message...")

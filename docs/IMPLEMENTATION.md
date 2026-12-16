@@ -657,6 +657,26 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=fzi_aura
 
 ### Custom Rosbags
 
+Custom rosbag sampling supports `all` (new messages), `latest` and `last_n`
+(cross-window histories), with per-topic receive-time `max_age`. Configure them
+with the YAML-string parameter `custom_rosbags_topic_policies`, e.g.
+`default: {mode: all}` followed by `/ego_data: {mode: latest, max_age: 0.1}`.
+`custom_rosbags_sample_trigger` selects `period` or `reference_topic`; the latter
+requires the published name in `custom_rosbags_reference_topic`.
+With retained histories, period sampling emits snapshots across recording gaps;
+the pure `all` default keeps the existing sparse windows. The recorded-clock
+option still substitutes the recorded clock for receive time when enabled.
+Headers are preserved. `custom_rosbags_time_basis` defaults to `received`;
+`header` is explicitly rejected pending [buffering and reordering](TODO_header_time_basis.md).
+Conversion paths include a generation-parameter hash to isolate sampling policies.
+
+The optional `~/samples` publisher (`publish_sample_packets`, default true) emits
+an atomic `std_msgs/String` JSON envelope only while subscribed. Version 1 has
+`sample_id`, `scene_id`, `timestamp_ns` and a `topics` mapping. Each resolved topic
+maps to its ROS `type` and a list of base64 CDR `messages`. Original topic streams
+remain available. This avoids inferring sample membership from original headers;
+limit the topic filter when using this payload-carrying transport for evaluation.
+
 Arbitrary rosbags, e.g. recorded with a vehicle during a real-world drive or in simulation, are converted into a dataset that is stored and replayed like the other datasets: its samples are written to rosbags of scenes in `$DATASET_DIR/custom_rosbags/bags/<version>`, and replaying them supports the same features, e.g. the `request_samples` service, `replay_only:=true`, `replay_rosbags` or streaming from S3. The recorded topics keep their names and message types, so that any message type installed in the environment is supported, e.g. sensor data of `sensor_msgs`, `perception_msgs/msg/EgoData` or `perception_msgs/msg/ObjectList`. Images and point clouds recorded compressed are stored as recorded and published decompressed as well, see below.
 
 | Source | Topic | Type | Description |

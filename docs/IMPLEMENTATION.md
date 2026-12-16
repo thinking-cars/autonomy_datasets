@@ -667,15 +667,13 @@ With retained histories, period sampling emits snapshots across recording gaps;
 the pure `all` default keeps the existing sparse windows. The recorded-clock
 option still substitutes the recorded clock for receive time when enabled.
 Headers are preserved. `custom_rosbags_time_basis` defaults to `received`;
-`header` is explicitly rejected pending [buffering and reordering](TODO_header_time_basis.md).
+`header` is rejected, as it requires buffering and reordering the messages.
 Conversion paths include a generation-parameter hash to isolate sampling policies.
 
-The optional `~/samples` publisher (`publish_sample_packets`, default true) emits
-an atomic `std_msgs/String` JSON envelope only while subscribed. Version 1 has
-`sample_id`, `scene_id`, `timestamp_ns` and a `topics` mapping. Each resolved topic
-maps to its ROS `type` and a list of base64 CDR `messages`. Original topic streams
-remain available. This avoids inferring sample membership from original headers;
-limit the topic filter when using this payload-carrying transport for evaluation.
+As the messages of a sample keep their original, differing header stamps, the node
+publishes an `autonomy_datasets_msgs/msg/SampleInfo` on `~/sample_info` after the
+messages of each sample: its ID, scene ID and stamp, and the topic and header of
+each of its messages, by which subscribers assign the messages they receive to it.
 
 Arbitrary rosbags, e.g. recorded with a vehicle during a real-world drive or in simulation, are converted into a dataset that is stored and replayed like the other datasets: its samples are written to rosbags of scenes in `$DATASET_DIR/custom_rosbags/bags/<version>`, and replaying them supports the same features, e.g. the `request_samples` service, `replay_only:=true`, `replay_rosbags` or streaming from S3. The recorded topics keep their names and message types, so that any message type installed in the environment is supported, e.g. sensor data of `sensor_msgs`, `perception_msgs/msg/EgoData` or `perception_msgs/msg/ObjectList`. Images and point clouds recorded compressed are stored as recorded and published decompressed as well, see below.
 

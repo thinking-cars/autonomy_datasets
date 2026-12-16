@@ -116,7 +116,7 @@ the directory of each rosbag, so that a rosbag directory can be uploaded as it i
 flowchart LR
     NODE("autonomy_datasets")
     SS0:::hidden o--o|~/request_samples| NODE
-    NODE -->|~/samples| P0:::hidden
+    NODE -->|~/sample_info| P0:::hidden
     classDef hidden display: none;
 ```
 
@@ -124,7 +124,7 @@ flowchart LR
 
 | Topic | Type | Description |
 | --- | --- | --- |
-| `~/samples` | `std_msgs/msg/String` | atomic packet of each published sample as JSON with `version`, `sample_id`, `scene_id`, `timestamp_ns` and, by topic, the type and the base64-encoded CDR messages of the sample; only published while subscribed and `publish_sample_packets` is true |
+| `~/sample_info` | `autonomy_datasets_msgs/msg/SampleInfo` | ID, scene ID and stamp of each published sample and the topic and header of each of its messages, published after them |
 
 #### Service Servers
 
@@ -153,7 +153,6 @@ flowchart LR
 | `replay_only` | `bool` | `false` | whether to only replay existing rosbags, which does not require the raw data of the dataset |
 | `wait_for_ack` | `bool` | `true` | whether to wait for subscriber acknowledgement after publishing |
 | `loop` | `bool` | `false` | restart from the beginning after publishing all samples |
-| `publish_sample_packets` | `bool` | `true` | publish atomic serialized sample packets on '~/samples' alongside the original topics |
 | `map_frame_id` | `string` | `map` | TF frame the Lanelet2 map is anchored to |
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |

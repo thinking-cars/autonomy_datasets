@@ -288,6 +288,29 @@ class TestPlaybackControl(unittest.TestCase):
         self.assertFalse(pending_request.await_result().success)
         self.assertFalse(controller.request_samples(mode=MODE_ALL_SAMPLES).success)
 
+    def test_failed_playback_answers_pending_and_further_requests_with_its_failure(self):
+        """A publish loop that raised answers a pending request as failed, even one for all samples."""
+        controller = PlaybackController(start_paused=True)
+
+        pending_request = SampleRequestStub(controller, mode=MODE_ALL_SAMPLES)
+        time.sleep(10 * POLL_INTERVAL_S)
+        controller.stop(failure="EndpointConnectionError: could not connect")
+
+        result = pending_request.await_result()
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, "playback failed: EndpointConnectionError: could not connect")
+        further = controller.request_samples(mode=MODE_NEXT_SAMPLES, num_samples=1)
+        self.assertFalse(further.success)
+        self.assertIn("EndpointConnectionError", further.message)
+
+    def test_stopping_after_a_failure_keeps_the_failure(self):
+        """The node stops playback again on shutdown, which does not hide why it failed."""
+        controller = PlaybackController(start_paused=True)
+        controller.stop(failure="boom")
+        controller.stop()
+
+        self.assertEqual(controller.request_samples(mode=MODE_ALL_SAMPLES).message, "playback failed: boom")
+
     def test_unknown_request_mode_is_rejected(self):
         """A request with an unsupported mode does not take control of the playback."""
         controller = PlaybackController()

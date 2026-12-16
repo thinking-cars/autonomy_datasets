@@ -14,6 +14,7 @@ import yaml
 from autonomy_datasets.datasets.rosbag.s3 import (
     download_rosbag_infos,
     is_s3_uri,
+    is_transport_error,
     join_s3_uri,
     RosbagInfo,
     S3McapReader,
@@ -70,6 +71,14 @@ SKIPPED_CORRUPTED = "corrupted"
 SKIPPED_WITHOUT_SCENE_ID = "without stored scene ID"
 
 
+class IncompleteReplayError(RuntimeError):
+    """Raised instead of skipping rosbags or samples if every rosbag must be replayed completely.
+
+    A replay of explicitly selected scenes, e.g. of a benchmark, must not silently publish a subset
+    of them, see ``require_complete_replay`` of :class:`RosbagReplayAdapter`.
+    """
+
+
 class RosbagReplayAdapter:
     """Dataset adapter for replaying samples from existing rosbags instead of generating new ones from raw data.
 
@@ -85,6 +94,7 @@ class RosbagReplayAdapter:
         request_stored_topics: bool = False,
         topic_filter: Optional[Callable[[str], bool]] = None,
         storage: Optional[S3Storage] = None,
+        require_complete_replay: bool = False,
     ):
         """Initialize the adapter with existing rosbag paths and pre-register topic publishers.
 
@@ -100,13 +110,20 @@ class RosbagReplayAdapter:
                 :class:`~autonomy_datasets.datasets.topic_filter.TopicFilter`; all stored topics
                 are added if not given.
             storage: S3 storage holding the rosbags whose paths are S3 URIs.
+            require_complete_replay: Whether every rosbag must be replayed with all its samples,
+                e.g. the rosbags of explicitly selected scenes; a rosbag that is corrupted or lacks
+                its scene ID then raises :class:`IncompleteReplayError` instead of being skipped,
+                also once its data turns out to be corrupted while it is replayed.
 
         Raises:
             AssertionError: If no rosbag paths are provided.
+            IncompleteReplayError: If ``require_complete_replay`` is set and a rosbag cannot be
+                replayed.
         """
         self.data_publishers = data_publishers
         self.restore_map = restore_map
         self.storage = storage
+        self.require_complete_replay = require_complete_replay
         self.current_bag_index = 0
 
         assert len(rosbag_paths) > 0, "RosbagReplayAdapter requires at least one existing bag to replay from"
@@ -155,6 +172,11 @@ class RosbagReplayAdapter:
             self.rosbag_paths.append(bag_path)
             self.scene_ids[bag_path] = info.custom_data[SCENE_ID_METADATA_KEY]
             self.rosbag_infos[bag_path] = info
+        if require_complete_replay and self.skipped_rosbags:
+            raise IncompleteReplayError(
+                f"{len(self.skipped_rosbags)} of the {self.found_rosbag_count} rosbag(s) to replay cannot be replayed: "
+                + ", ".join(f"'{bag_path}' ({reason})" for bag_path, reason in self.skipped_rosbags.items())
+            )
         if filtered_topics:
             LOGGER.info(f"Not replaying stored topics excluded by the topic filter: {', '.join(sorted(filtered_topics))}")
         LOGGER.info(f"Replaying {self._rosbag_counts()}")
@@ -277,10 +299,13 @@ class RosbagReplayAdapter:
                     last_timestamp = timestamp
                 # the MCAP storage plugin ends reading at corrupted data without raising an error
                 if read_message_count < message_count:
-                    LOGGER.warn(
-                        f"Rosbag '{bag_path}' is corrupted, reading it ended after {read_message_count} of its "
-                        f"{message_count} requested messages; skipped its remaining samples"
+                    corruption = (
+                        f"Rosbag '{bag_path}' of scene '{scene_id}' is corrupted, reading it ended after "
+                        f"{read_message_count} of its {message_count} requested messages"
                     )
+                    if self.require_complete_replay:
+                        raise IncompleteReplayError(corruption)
+                    LOGGER.warn(f"{corruption}; skipped its remaining samples")
                     ended_early_count += 1
                 elif last_timestamp is not None:
                     # the last sample is not followed by a sample that would yield it, so it is
@@ -290,8 +315,19 @@ class RosbagReplayAdapter:
                     else:
                         i += 1
                         yield i, sample
+            except IncompleteReplayError:
+                raise
             except Exception as error:
+                if is_transport_error(error):
+                    # the remaining rosbags would fail alike, so that skipping this one would end the
+                    # pass as if it was complete, with the scenes that could not be streamed missing
+                    LOGGER.error(
+                        f"Failed to stream rosbag '{bag_path}' of scene '{scene_id}' from S3 ({error!r}); " "stopping the replay"
+                    )
+                    raise
                 # a rosbag that is corrupted within its data is only noticed while reading it
+                if self.require_complete_replay:
+                    raise IncompleteReplayError(f"Failed to read rosbag '{bag_path}' of scene '{scene_id}' ({error})") from error
                 LOGGER.warn(f"Failed to read rosbag '{bag_path}' ({error}); skipping its remaining samples")
                 ended_early_count += 1
 
@@ -394,7 +430,11 @@ def read_rosbag_map(bag_path: str, storage: Optional[S3Storage] = None) -> Dict[
 
     Returns:
         The ``map_contents``, ``map_origin_lat`` and ``map_origin_lon`` sample fields, or an
-        empty dict if the rosbag was recorded without a map.
+        empty dict if the rosbag was recorded without a map or its map cannot be read.
+
+    Raises:
+        Exception: An error of the connection to S3, see :func:`is_transport_error`, as replaying
+            without the map would not be the only consequence of it.
     """
     if is_s3_uri(bag_path):
         assert storage is not None, "S3 rosbags require a storage"
@@ -413,6 +453,9 @@ def read_rosbag_map(bag_path: str, storage: Optional[S3Storage] = None) -> Dict[
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
+        # some errors of the connection to S3 are OSErrors, which are no reason to replay without map
+        if is_transport_error(error):
+            raise
         LOGGER.warn(f"Failed to read map stored with rosbag '{bag_path}' ({error}); replaying without map")
         return {}
 
@@ -424,6 +467,8 @@ def read_rosbag_map(bag_path: str, storage: Optional[S3Storage] = None) -> Dict[
             "map_origin_lon": float(metadata.get("map_origin_lon", 0.0)),
         }
     except (OSError, AttributeError, TypeError, ValueError) as error:
+        if is_transport_error(error):
+            raise
         LOGGER.warn(f"Failed to read map stored with rosbag '{bag_path}' ({error}); replaying without map")
         return {}
 
@@ -537,6 +582,68 @@ def find_existing_rosbags(
     )
 
 
+def rosbag_name(bag_path: str) -> str:
+    """Returns the name of a rosbag, i.e. the name of its directory, of a local path or an S3 URI."""
+    return os.path.basename(bag_path.rstrip("/"))
+
+
+def scene_id_from_rosbag_name(bag_path: str, dataset: str, dataset_split: str) -> Optional[str]:
+    """Returns the scene ID a rosbag is named after, i.e. its name after ``<dataset>_<split>_<index>_``.
+
+    Unlike the scene index, which depends on the order the rosbags were generated in, the scene ID
+    names the same scene in every storage and after regenerating the rosbags.
+
+    Args:
+        bag_path: Path or S3 URI of the rosbag directory.
+        dataset: Name of the dataset.
+        dataset_split: Split of the dataset.
+
+    Returns:
+        The scene ID, which may contain underscores, or None if the rosbag is not named after a
+        scene of the split.
+    """
+    prefix = f"{dataset}_{dataset_split}_"
+    bag_name = rosbag_name(bag_path)
+    if not bag_name.startswith(prefix):
+        return None
+    scene_index, _, scene_id = bag_name[len(prefix) :].partition("_")
+    if not scene_index.isdigit() or not scene_id:
+        return None
+    return scene_id
+
+
+def parse_scene_ids(value: str) -> list[str]:
+    """Returns the scene IDs of a comma-separated list, e.g. of the 'replay_scenes' parameter."""
+    return list(dict.fromkeys(scene_id.strip() for scene_id in value.split(",") if scene_id.strip()))
+
+
+def select_rosbags(
+    existing_bags: list[str], scene_ids: list[str], dataset: str, dataset_split: str
+) -> Tuple[list[str], list[str]]:
+    """Selects the rosbags to replay among the existing ones by the IDs of their scenes.
+
+    A rosbag is selected by the scene ID it is named after, see :func:`scene_id_from_rosbag_name`,
+    so that the rosbags that are not selected are never read, e.g. not transferred from S3.
+
+    Args:
+        existing_bags: Paths or S3 URIs of the existing rosbags, e.g. of ``find_existing_rosbags``.
+        scene_ids: IDs of the scenes to replay, e.g. nuScenes scene tokens, as replaying them
+            publishes them; all existing rosbags are selected if empty.
+        dataset: Name of the dataset.
+        dataset_split: Split of the dataset.
+
+    Returns:
+        The selected rosbags in the order of ``existing_bags``, and the scene IDs that match no
+        existing rosbag.
+    """
+    if not scene_ids:
+        return list(existing_bags), []
+    wanted = set(scene_ids)
+    selected = [bag for bag in existing_bags if scene_id_from_rosbag_name(bag, dataset, dataset_split) in wanted]
+    found = {scene_id_from_rosbag_name(bag, dataset, dataset_split) for bag in selected}
+    return selected, [scene_id for scene_id in scene_ids if scene_id not in found]
+
+
 def get_latest_stored_scene_index(existing_bags: list[str], dataset: str, dataset_split: str) -> int:
     """Return the highest stored 1-based scene index encoded in rosbag directory names."""
     if not existing_bags:
@@ -631,7 +738,6 @@ def get_stored_scene_ids(existing_bags: list[str], dataset: str, dataset_split: 
         dataset: Name of the dataset.
         dataset_split: Split of the dataset.
     """
-    prefix = f"{dataset}_{dataset_split}_"
     metadata_io = rosbag2_py.MetadataIo()
     scene_ids = set()
     for bag_path in existing_bags:
@@ -640,9 +746,8 @@ def get_stored_scene_ids(existing_bags: list[str], dataset: str, dataset_split: 
         except RuntimeError:
             scene_id = None
         if scene_id is None:
-            bag_name = os.path.basename(bag_path)
-            scene_index, _, scene_id = bag_name[len(prefix) :].partition("_") if bag_name.startswith(prefix) else ("", "", "")
-            if not scene_index.isdigit() or not scene_id:
+            scene_id = scene_id_from_rosbag_name(bag_path, dataset, dataset_split)
+            if scene_id is None:
                 LOGGER.warn(f"Cannot determine the scene stored in rosbag '{bag_path}'; its scene is generated again")
                 continue
         scene_ids.add(scene_id)

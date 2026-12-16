@@ -21,6 +21,7 @@ from autonomy_datasets.datasets.rosbag.rosbag import (
     format_rosbag_counts,
     generation_parameter_warnings,
     get_stored_scene_ids,
+    IncompleteReplayError,
     read_generation_parameters,
     RosbagReplayAdapter,
     SKIPPED_WITHOUT_SCENE_ID,
@@ -232,6 +233,15 @@ class TestStoredSceneIds(unittest.TestCase):
         self.assertEqual(adapter.rosbag_paths, bags[:1])
         self.assertEqual(adapter.skipped_rosbags, {bags[1]: SKIPPED_WITHOUT_SCENE_ID})
         self.assertEqual(adapter._rosbag_counts(), "1 of 2 rosbag(s); 1 skipped: 1 without stored scene ID")
+
+    def test_complete_replay_rejects_rosbags_without_scene_id(self):
+        """A rosbag without a stored scene ID fails a replay that must be complete instead of being skipped."""
+        bags = [
+            self._write_rosbag("nuscenes_mini_val_00001_token-1", scene_id="token-1"),
+            self._write_rosbag("nuscenes_mini_val_00002_token-2"),
+        ]
+        with self.assertRaisesRegex(IncompleteReplayError, "without stored scene ID"):
+            RosbagReplayAdapter(bags, {"/clock": None}, restore_map=False, require_complete_replay=True)
 
 
 class TestRosbagCounts(unittest.TestCase):

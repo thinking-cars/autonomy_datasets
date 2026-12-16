@@ -16,17 +16,23 @@ requested topics.
 
 The rosbags are stored in S3 with the same layout as below ``datasets_path``, i.e. in
 ``<url>/<dataset>/bags/<version>/<rosbag>/``. The credentials of the S3 server are read from the
-standard environment variables ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY``.
+standard environment variables ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY``. The TLS
+certificate of the S3 server is verified, unless that is turned off for a server whose certificate
+does not verify, e.g. a self-signed one.
 """
 
 import heapq
 import io
 import itertools
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Collection, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Tuple, TypeVar
 
 import yaml
+from autonomy_datasets.datasets.utils import DatasetLogger
+
+LOGGER = DatasetLogger("s3")
 
 S3_URI_SCHEME = "s3://"
 
@@ -53,6 +59,33 @@ PREFETCHED_SIZE = 32 * 1024 * 1024
 
 # Number of rosbags whose metadata is downloaded in parallel
 METADATA_DOWNLOAD_WORKERS = 16
+
+# A request that fails with an error that may be transient, e.g. as the connection breaks off or
+# times out, including while downloading the data it responds with, is made up to this many times
+# in total ...
+REQUEST_ATTEMPTS = 4
+# ... waiting this long before the first retry, and twice as long before each further one. The S3
+# client does not retry requests itself, as its retries are neither logged nor bounded in time.
+RETRY_DELAY_S = 2.0
+
+# Time to wait for a connection to the S3 server to be established, and for the server to respond
+# or to send more data, before an attempt of a request fails; the S3 client waits for a minute
+# otherwise, which a connection that silently drops its packets lets pass on every attempt
+CONNECT_TIMEOUT_S = 10.0
+READ_TIMEOUT_S = 20.0
+
+# Error codes of the S3 server that a repeated request may not fail with, besides server errors
+_TRANSIENT_ERROR_CODES = {
+    "RequestTimeout",
+    "RequestTimeoutException",
+    "SlowDown",
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "RequestLimitExceeded",
+}
+
+_T = TypeVar("_T")
 
 # Length of the record opcode and the record length preceding the content of each MCAP record
 _RECORD_PREFIX_LENGTH = 1 + 8
@@ -82,10 +115,68 @@ def join_s3_uri(uri: str, *parts: str) -> str:
     return "/".join([uri.rstrip("/"), *(part.strip("/") for part in parts if part)])
 
 
+def _error_code(error: BaseException) -> Optional[str]:
+    """Returns the error code of an error response of the S3 server, e.g. 'NoSuchKey', if the error has one.
+
+    Errors without a response of the server, e.g. timeouts, may have their ``response`` set to None.
+    """
+    response = getattr(error, "response", None)
+    return response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+
+
+def is_transport_error(error: BaseException) -> bool:
+    """Returns whether an error is one of the connection to the S3 server rather than of the data it serves.
+
+    A connection that cannot be established, times out or breaks off while downloading, or a server
+    that rejects or fails requests, fails the remaining rosbags alike, so that such an error must
+    not be taken for a corrupted rosbag, which is skipped. Some of these errors of botocore are
+    ``OSError``s, so that they are told apart from the errors of reading local files by their type.
+
+    Args:
+        error: Error raised while reading a rosbag or a file stored with it.
+    """
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    try:
+        # imported here, so that boto3 is only required if rosbags are streamed from S3
+        from botocore.exceptions import BotoCoreError, ClientError
+        from urllib3.exceptions import HTTPError
+    except ImportError:
+        return False
+    if isinstance(error, ClientError):
+        # a byte range beyond the end of a file is requested by the index of a corrupted MCAP file
+        return _error_code(error) not in ("InvalidRange", "416")
+    return isinstance(error, (BotoCoreError, HTTPError))
+
+
+def is_retryable_error(error: BaseException) -> bool:
+    """Returns whether a request that failed with an error may succeed if it is made again.
+
+    Unlike e.g. missing credentials or denied access, a connection that cannot be established, times
+    out or breaks off, and a server that fails or throttles requests, may recover.
+
+    Args:
+        error: Error a request or the download of the data it responds with failed with.
+    """
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    try:
+        from botocore.exceptions import ClientError
+        from botocore.exceptions import ConnectionError as BotocoreConnectionError
+        from botocore.exceptions import HTTPClientError, IncompleteReadError
+        from urllib3.exceptions import HTTPError
+    except ImportError:
+        return False
+    if isinstance(error, ClientError):
+        status = (getattr(error, "response", None) or {}).get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        return status >= 500 or status == 429 or _error_code(error) in _TRANSIENT_ERROR_CODES
+    return isinstance(error, (BotocoreConnectionError, HTTPClientError, IncompleteReadError, HTTPError))
+
+
 class S3Storage:
     """Reads objects and object listings of an S3 server."""
 
-    def __init__(self, endpoint_url: Optional[str] = None, client: Optional[Any] = None):
+    def __init__(self, endpoint_url: Optional[str] = None, client: Optional[Any] = None, verify_tls: bool = True):
         """Connects to an S3 server.
 
         Args:
@@ -93,17 +184,29 @@ class S3Storage:
                 URL, the endpoint is taken from the environment variable ``AWS_ENDPOINT_URL``, or
                 AWS S3 is used.
             client: S3 client to use instead of a ``boto3`` client, e.g. in tests.
+            verify_tls: Whether the TLS certificate of the S3 server is verified; without, any
+                certificate is accepted, e.g. a self-signed one, which exposes the connection to
+                whoever can intercept it.
         """
         if client is None:
             # imported here, so that boto3 is only required if rosbags are streamed from S3
             import boto3
             from botocore.config import Config
 
+            if not verify_tls:
+                import urllib3
+
+                # otherwise every request of the replay warns about the unverified certificate
+                urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
             client = boto3.client(
                 "s3",
                 endpoint_url=endpoint_url or None,
+                verify=verify_tls,
                 config=Config(
-                    retries={"max_attempts": 5, "mode": "standard"},
+                    # requests are retried by the storage, see REQUEST_ATTEMPTS
+                    retries={"total_max_attempts": 1, "mode": "standard"},
+                    connect_timeout=CONNECT_TIMEOUT_S,
+                    read_timeout=READ_TIMEOUT_S,
                     max_pool_connections=max(METADATA_DOWNLOAD_WORKERS, PREFETCHED_REQUESTS) + 1,
                 ),
             )
@@ -123,7 +226,7 @@ class S3Storage:
             kwargs = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
             if continuation_token is not None:
                 kwargs["ContinuationToken"] = continuation_token
-            response = self.client.list_objects_v2(**kwargs)
+            response = self._with_retries(f"{uri}'", lambda: self.client.list_objects_v2(**kwargs))
             for common_prefix in response.get("CommonPrefixes", []):
                 subdirectories.append(f"{S3_URI_SCHEME}{bucket}/{common_prefix['Prefix'].rstrip('/')}")
             if not response.get("IsTruncated"):
@@ -141,7 +244,8 @@ class S3Storage:
         kwargs = {"Bucket": bucket, "Key": key}
         if start is not None or end is not None:
             kwargs["Range"] = f"bytes={start or 0}-{'' if end is None else end - 1}"
-        return self._get_object(uri, **kwargs)["Body"].read()
+        data, _ = self._download(uri, **kwargs)
+        return data
 
     def read_tail(self, uri: str, length: int) -> Tuple[bytes, int]:
         """Downloads the last ``length`` bytes of an object.
@@ -154,20 +258,69 @@ class S3Storage:
             FileNotFoundError: If the object does not exist.
         """
         bucket, key = split_s3_uri(uri)
-        response = self._get_object(uri, Bucket=bucket, Key=key, Range=f"bytes=-{length}")
-        data = response["Body"].read()
+        data, response = self._download(uri, Bucket=bucket, Key=key, Range=f"bytes=-{length}")
         # the total size follows the slash of the content range, e.g. "bytes 100-199/200"
         content_range = response.get("ContentRange")
         size = int(content_range.rsplit("/", 1)[1]) if content_range else len(data)
         return data, size
+
+    def _download(self, uri: str, **kwargs) -> Tuple[bytes, Dict[str, Any]]:
+        """Calls ``get_object`` and downloads the data it responds with, retrying both if they fail.
+
+        Returns:
+            The data downloaded, and the response it was downloaded with.
+
+        Raises:
+            FileNotFoundError: If the object does not exist.
+        """
+
+        def attempt() -> Tuple[bytes, Dict[str, Any]]:
+            response = self._get_object(uri, **kwargs)
+            body = response["Body"]
+            try:
+                return body.read(), response
+            except Exception:
+                # the connection the data was downloaded with is discarded rather than reused
+                body.close()
+                raise
+
+        # several byte ranges of an MCAP file are downloaded in parallel, which are told apart in the log
+        return self._with_retries(f"{uri}' ({kwargs['Range']})" if "Range" in kwargs else f"{uri}'", attempt)
+
+    @staticmethod
+    def _with_retries(target: str, attempt: Callable[[], _T]) -> _T:
+        """Makes a request until it succeeds, it fails with an error that is not transient, or all attempts fail.
+
+        Args:
+            target: What the request is made for, logged with its failures after an opening quote,
+                e.g. ``s3://bucket/key' (bytes=0-99)``.
+            attempt: Makes the request once and returns its result.
+        """
+        attempt_number = 1
+        delay_s = RETRY_DELAY_S
+        while True:
+            try:
+                return attempt()
+            except Exception as error:
+                if not is_retryable_error(error):
+                    raise
+                if attempt_number >= REQUEST_ATTEMPTS:
+                    LOGGER.error(f"Request for '{target} failed on all {REQUEST_ATTEMPTS} attempts ({error!r})")
+                    raise
+                attempt_number += 1
+                LOGGER.warn(
+                    f"Request for '{target} failed ({error!r}), retrying in {delay_s:g} s "
+                    f"(attempt {attempt_number} of {REQUEST_ATTEMPTS})"
+                )
+                time.sleep(delay_s)
+                delay_s *= 2
 
     def _get_object(self, uri: str, **kwargs) -> Dict[str, Any]:
         """Calls ``get_object`` and reports missing objects as ``FileNotFoundError``."""
         try:
             return self.client.get_object(**kwargs)
         except Exception as error:
-            code = getattr(error, "response", {}).get("Error", {}).get("Code")
-            if code in ("NoSuchKey", "404", "NotFound"):
+            if _error_code(error) in ("NoSuchKey", "404", "NotFound"):
                 raise FileNotFoundError(f"'{uri}' does not exist") from error
             raise
 
@@ -223,8 +376,7 @@ def read_s3_rosbag_info(storage: S3Storage, bag_uri: str, mcap_magic: bytes) -> 
         except FileNotFoundError as error:
             raise ValueError(f"file '{relative_file_path}' does not exist") from error
         except Exception as error:
-            code = getattr(error, "response", {}).get("Error", {}).get("Code")
-            if code in ("InvalidRange", "416"):
+            if _error_code(error) in ("InvalidRange", "416"):
                 raise ValueError(f"file '{relative_file_path}' is truncated") from error
             raise
         if tail != mcap_magic:

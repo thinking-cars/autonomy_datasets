@@ -668,7 +668,9 @@ the pure `all` default keeps the existing sparse windows. The recorded-clock
 option still substitutes the recorded clock for receive time when enabled.
 Headers are preserved. `custom_rosbags_time_basis` defaults to `received`;
 `header` is rejected, as it requires buffering and reordering the messages.
-Conversion paths include a generation-parameter hash to isolate sampling policies.
+Like the other generation parameters, the sampling parameters are stored in the
+metadata of the rosbags; replaying rosbags generated with other ones warns about
+them, and `overwrite_rosbag:=true` generates them again.
 
 As the messages of a sample keep their original, differing header stamps, the node
 publishes an `autonomy_datasets_msgs/msg/SampleInfo` on `~/sample_info` after the

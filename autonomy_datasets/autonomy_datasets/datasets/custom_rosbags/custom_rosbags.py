@@ -122,7 +122,7 @@ class CustomRosbagsAdapter(DatasetAdapter):
             stored_scene_ids: IDs of the scenes whose rosbags are already stored, which are skipped.
             topic_filter: Returns whether a topic is published, applied to the published names of
                 the recorded topics.
-            time_basis: Only ``received`` is implemented; header-time reordering is a documented TODO.
+            time_basis: Only ``received`` is implemented; header-time reordering is future work.
             sample_trigger: ``period`` or ``reference_topic``.
             reference_topic: Published topic whose received messages trigger samples.
             topic_policy_config: YAML string with default and per-topic mode, n and max_age.

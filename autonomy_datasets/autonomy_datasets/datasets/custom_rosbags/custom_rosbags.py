@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import rosbag2_py
+from autonomy_datasets.datasets.custom_rosbags.sampling import TopicSampler, topic_policies
 from autonomy_datasets.datasets.dataset import add_sample_message, DatasetAdapter
 from autonomy_datasets.datasets.rosbag.rosbag import get_rosbag_root_dir
 from autonomy_datasets.datasets.utils import DatasetLogger, message_class
@@ -79,10 +80,11 @@ class InputRosbag:
 
 
 class CustomRosbagsAdapter(DatasetAdapter):
-    """Generates a dataset from arbitrary rosbags, publishing their recorded topics in samples of a fixed period."""
+    """Generate samples at period boundaries or reference messages with per-topic selection."""
 
-    VERSION = "1.0.0"
+    VERSION = "1.1.0"
     RELEASE_NOTES = {
+        "1.1.0": "Received-time topic selection, bounded histories and reference-topic sampling",
         "1.0.0": "Initial integration of arbitrary rosbags into Autonomy.Datasets",
     }
 
@@ -97,6 +99,10 @@ class CustomRosbagsAdapter(DatasetAdapter):
         topic_remappings: Iterable[str] = (),
         stored_scene_ids: Optional[Iterable[str]] = None,
         topic_filter: Optional[Callable[[str], bool]] = None,
+        time_basis: str = "received",
+        sample_trigger: str = "period",
+        reference_topic: str = "",
+        topic_policy_config: str = "",
     ) -> None:
         """Find the rosbags to convert and register the recorded topics that are converted.
 
@@ -116,6 +122,10 @@ class CustomRosbagsAdapter(DatasetAdapter):
             stored_scene_ids: IDs of the scenes whose rosbags are already stored, which are skipped.
             topic_filter: Returns whether a topic is published, applied to the published names of
                 the recorded topics.
+            time_basis: Only ``received`` is implemented; header-time reordering is future work.
+            sample_trigger: ``period`` or ``reference_topic``.
+            reference_topic: Published topic whose received messages trigger samples.
+            topic_policy_config: YAML string with default and per-topic mode, n and max_age.
 
         Raises:
             ValueError: If a parameter is invalid, or no recorded topic is converted.
@@ -129,6 +139,17 @@ class CustomRosbagsAdapter(DatasetAdapter):
             raise ValueError(f"Rosbag duration must not be negative, got {rosbag_duration_seconds} s")
         self.scene_duration_ns = round(rosbag_duration_seconds * _NANOSECONDS_PER_SECOND)
         self.use_recorded_clock = use_recorded_clock
+        if time_basis != "received":
+            raise ValueError("Only time_basis='received' is implemented; header-time buffering is planned")
+        if sample_trigger not in ("period", "reference_topic"):
+            raise ValueError("sample_trigger must be 'period' or 'reference_topic'")
+        if sample_trigger == "reference_topic" and not reference_topic.strip("/"):
+            raise ValueError("reference_topic sampling requires a reference topic")
+        self.sample_trigger = sample_trigger
+        self.reference_topic = "/" + reference_topic.lstrip("/") if reference_topic else ""
+        if self.reference_topic in (_CLOCK_TOPIC, _TF_STATIC_TOPIC):
+            raise ValueError("The reference topic must be a recorded non-static data topic")
+        self.default_policy, self.topic_policies = topic_policies(topic_policy_config)
         remappings = parse_topic_remappings(topic_remappings)
 
         input_rosbags = find_input_rosbags(dataset_root_dir, split)
@@ -169,6 +190,13 @@ class CustomRosbagsAdapter(DatasetAdapter):
                 "check 'include_topics' and 'exclude_topics', and whether their message types are installed"
             )
         converted_topics = {topic for rosbag in self.input_rosbags for topic in rosbag.output_topics.values()}
+        if self.sample_trigger == "reference_topic":
+            for rosbag in self.input_rosbags:
+                if not any(
+                    "/" + published.lstrip("/") == self.reference_topic and rosbag.message_counts[recorded] > 0
+                    for recorded, published in rosbag.output_topics.items()
+                ):
+                    raise ValueError(f"Reference topic '{self.reference_topic}' is not converted from '{rosbag.path}'")
         LOGGER.info(f"Converting {len(converted_topics)} topic(s) of {len(self.input_rosbags)} rosbag(s)")
 
     def _register_rosbag(
@@ -266,7 +294,10 @@ class CustomRosbagsAdapter(DatasetAdapter):
         sample_ns: Optional[int] = None
         scene_id = ""
         scene_start = scene_stored = False
-        messages: List[Tuple[str, Any]] = []
+        sampler = TopicSampler(self.default_policy, self.topic_policies)
+        dense_periods = any(
+            sampler.policy(topic).mode != "all" for topic in rosbag.output_topics.values() if topic != _TF_STATIC_TOPIC
+        )
         read_counts: Counter = Counter()
         skipped_count = 0
 
@@ -275,16 +306,30 @@ class CustomRosbagsAdapter(DatasetAdapter):
             nonlocal static_transforms_message
             assert sample_ns is not None
             sample: Dict[str, Any] = {"scene_id": scene_id, _CLOCK_TOPIC: _clock(sample_ns)}
-            for topic, message in messages:
-                add_sample_message(sample, topic, message)
+            for topic, selected in sampler.take(sample_ns).items():
+                for message in selected:
+                    add_sample_message(sample, topic, message)
             if static_transforms:
                 if static_transforms_message is None:
                     static_transforms_message = TFMessage(transforms=list(static_transforms.values()))
                 sample[_TF_STATIC_TOPIC] = static_transforms_message
             if scene_start:
                 for topic, message in latched_messages.items():
-                    sample.setdefault(topic, message)
+                    policy = sampler.policy(topic)
+                    if policy.mode == "all" and policy.max_age is None:
+                        sample.setdefault(topic, message)
             return sample
+
+        def start_sample(timestamp_ns: int):
+            nonlocal sample_ns, first_sample_ns, scene_id, scene_start, scene_stored
+            if first_sample_ns is None:
+                first_sample_ns = timestamp_ns
+            scene_index = (timestamp_ns - first_sample_ns) // self.scene_duration_ns if self.scene_duration_ns else 0
+            next_scene_id = f"{rosbag.name}-{scene_numbers.setdefault(scene_index, len(scene_numbers) + 1):05d}"
+            scene_start = next_scene_id != scene_id
+            scene_id = next_scene_id
+            scene_stored = self.is_scene_stored(scene_id)
+            sample_ns = timestamp_ns
 
         def deserialize(recorded_topic: str, data: bytes) -> Any:
             """Returns the message of a recorded topic."""
@@ -327,34 +372,32 @@ class CustomRosbagsAdapter(DatasetAdapter):
                     skipped_count += 1
                 continue
 
-            message_sample_ns = -(-time_ns // self.sample_period_ns) * self.sample_period_ns
-            # messages received out of order, e.g. read from a rosbag lacking its message index,
-            # belong to the sample being collected, as the earlier samples have already been yielded
-            if sample_ns is None or message_sample_ns > sample_ns:
-                if sample_ns is not None and not scene_stored:
-                    yield collected_sample()
-                if first_sample_ns is None:
-                    first_sample_ns = message_sample_ns
-                scene_index = (message_sample_ns - first_sample_ns) // self.scene_duration_ns if self.scene_duration_ns else 0
-                next_scene_id = f"{rosbag.name}-{scene_numbers.setdefault(scene_index, len(scene_numbers) + 1):05d}"
-                scene_start = next_scene_id != scene_id
-                scene_id = next_scene_id
-                scene_stored = self.is_scene_stored(scene_id)
-                sample_ns = message_sample_ns
-                messages = []
+            if self.sample_trigger == "period":
+                message_sample_ns = -(-time_ns // self.sample_period_ns) * self.sample_period_ns
+                if sample_ns is None:
+                    start_sample(message_sample_ns)
+                while message_sample_ns > sample_ns:
+                    completed = collected_sample()
+                    if not scene_stored:
+                        yield completed
+                    start_sample(sample_ns + self.sample_period_ns if dense_periods else message_sample_ns)
 
             if latched:
                 message = keep_latched(recorded_topic, data)
                 if output_topic == _TF_STATIC_TOPIC:
                     continue
-            elif scene_stored:
+            elif scene_stored and sampler.policy(output_topic).mode == "all" and self.sample_trigger == "period":
                 # the messages of stored scenes are not deserialized, as they are not published
                 continue
             else:
                 message = deserialize(recorded_topic, data)
-            if not scene_stored:
-                messages.append((output_topic, message))
-        if sample_ns is not None and not scene_stored:
+            sampler.add(output_topic, message, time_ns)
+            if self.sample_trigger == "reference_topic" and "/" + output_topic.lstrip("/") == self.reference_topic:
+                start_sample(time_ns)
+                completed = collected_sample()
+                if not scene_stored:
+                    yield completed
+        if self.sample_trigger == "period" and sample_ns is not None and not scene_stored:
             yield collected_sample()
 
         if skipped_count:

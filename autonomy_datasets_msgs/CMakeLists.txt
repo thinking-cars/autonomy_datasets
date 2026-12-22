@@ -14,6 +14,7 @@ ament_export_dependencies(
 set(msg_files
     "msg/ObjectListMetaInfo.msg"
     "msg/ObjectMetaInfo.msg"
+    "msg/SampleInfo.msg"
 )
 
 set(srv_files

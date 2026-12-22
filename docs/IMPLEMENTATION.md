@@ -657,6 +657,26 @@ ros2 launch autonomy_datasets autonomy_datasets.launch.py dataset:=fzi_aura
 
 ### Custom Rosbags
 
+Custom rosbag sampling supports `all` (new messages), `latest` and `last_n`
+(cross-window histories), with per-topic receive-time `max_age`. Configure them
+with the YAML-string parameter `custom_rosbags_topic_policies`, e.g.
+`default: {mode: all}` followed by `/ego_data: {mode: latest, max_age: 0.1}`.
+`custom_rosbags_sample_trigger` selects `period` or `reference_topic`; the latter
+requires the published name in `custom_rosbags_reference_topic`.
+With retained histories, period sampling emits snapshots across recording gaps;
+the pure `all` default keeps the existing sparse windows. The recorded-clock
+option still substitutes the recorded clock for receive time when enabled.
+Headers are preserved. `custom_rosbags_time_basis` defaults to `received`;
+`header` is rejected, as it requires buffering and reordering the messages.
+Like the other generation parameters, the sampling parameters are stored in the
+metadata of the rosbags; replaying rosbags generated with other ones warns about
+them, and `overwrite_rosbag:=true` generates them again.
+
+As the messages of a sample keep their original, differing header stamps, the node
+publishes an `autonomy_datasets_msgs/msg/SampleInfo` on `~/sample_info` after the
+messages of each sample: its ID, scene ID and stamp, and the topic and header of
+each of its messages, by which subscribers assign the messages they receive to it.
+
 Arbitrary rosbags, e.g. recorded with a vehicle during a real-world drive or in simulation, are converted into a dataset that is stored and replayed like the other datasets: its samples are written to rosbags of scenes in `$DATASET_DIR/custom_rosbags/bags/<version>`, and replaying them supports the same features, e.g. the `request_samples` service, `replay_only:=true`, `replay_scenes` or streaming from S3. The recorded topics keep their names and message types, so that any message type installed in the environment is supported, e.g. sensor data of `sensor_msgs`, `perception_msgs/msg/EgoData` or `perception_msgs/msg/ObjectList`. Images and point clouds recorded compressed are stored as recorded and published decompressed as well, see below.
 
 | Source | Topic | Type | Description |

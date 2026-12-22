@@ -32,8 +32,11 @@ from tf2_msgs.msg import TFMessage
 NODE_NAME = "datasets"
 NODE_NAMESPACE = "/"
 
-# Publishers every ROS node advertises; not part of the dataset output.
-INFRA_TOPICS = {"/parameter_events", "/rosout"}
+# Topic on which the node lists the messages of each published sample.
+SAMPLE_INFO_TOPIC = f"{NODE_NAMESPACE.rstrip('/')}/{NODE_NAME}/sample_info"
+
+# Publishers every ROS node advertises, and the sample info; not part of the dataset output.
+INFRA_TOPICS = {"/parameter_events", "/rosout", SAMPLE_INFO_TOPIC}
 
 # Message type strings (as reported by the graph) mapped to their python classes.
 TYPE_MAP = {

@@ -127,8 +127,15 @@ the directory of each rosbag, so that a rosbag directory can be uploaded as it i
 flowchart LR
     NODE("autonomy_datasets")
     SS0:::hidden o--o|~/request_samples| NODE
+    NODE -->|~/sample_info| P0:::hidden
     classDef hidden display: none;
 ```
+
+#### Published Topics
+
+| Topic | Type | Description |
+| --- | --- | --- |
+| `~/sample_info` | `autonomy_datasets_msgs/msg/SampleInfo` | ID, scene ID and stamp of each published sample and the topic and header of each of its messages, published after them |
 
 #### Service Servers
 
@@ -193,6 +200,10 @@ flowchart LR
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
 | `fzi_aura_lanelet2_lane_width` | `float` | `3.5` | assumed lane width in meters used to synthesize the lane boundaries of OpenStreetMap roads |
 | `fzi_aura_overpass_url` | `string` | `https://overpass-api.de/api/interpreter` | Overpass API endpoint the OpenStreetMap roads of the FZI-AURA Lanelet2 maps are fetched from |
+| `custom_rosbags_time_basis` | `string` | `received` | time basis of the sample boundaries and message ages; only 'received', the receive timestamps of the messages, is implemented, as header time requires reordering |
+| `custom_rosbags_sample_trigger` | `string` | `period` | 'period' for samples at fixed boundaries, 'reference_topic' for one sample per received message of custom_rosbags_reference_topic |
+| `custom_rosbags_reference_topic` | `string` | - | published name, after remapping, of the topic whose messages trigger the samples; required by the sample trigger 'reference_topic' |
+| `custom_rosbags_topic_policies` | `string` | - | YAML mapping of 'default' and per-topic rules selecting the messages of a sample, with 'mode' ('all', 'latest' or 'last_n'), positive 'n' and optional nonnegative 'max_age' in seconds |
 | `custom_rosbags_sample_period_seconds` | `float` | `0.1` | period of the samples of the custom rosbags in seconds; the messages received within a period are published as one sample, timestamped at the end of the period |
 | `custom_rosbags_rosbag_duration_seconds` | `float` | `20.0` | duration of each rosbag scene a custom rosbag is split into in seconds; 0.0 converts each custom rosbag into a single scene |
 | `custom_rosbags_use_recorded_clock` | `bool` | `true` | whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. in simulation, by the recorded clock instead of by the receive timestamps of the messages |

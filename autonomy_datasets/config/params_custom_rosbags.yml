@@ -4,7 +4,7 @@
 
     dataset: custom_rosbags
     # all, or the subdirectory of the dataset directory holding the rosbags to convert, e.g. a test drive
-    dataset_split: adfunoff-real
+    dataset_split: real-dataset
     custom_rosbags_sample_period_seconds: 0.1  # messages received within a period are published as one sample
     custom_rosbags_rosbag_duration_seconds: 20.0  # 0.0 converts each rosbag into a single scene
     custom_rosbags_use_recorded_clock: true  # time the samples by a recorded '/clock' topic, e.g. in simulation

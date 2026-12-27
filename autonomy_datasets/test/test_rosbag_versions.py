@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import unittest
 
+from autonomy_datasets.datasets.custom_rosbags.custom_rosbags import CustomRosbagsAdapter
 from autonomy_datasets.datasets.dataset import DatasetAdapter
 from autonomy_datasets.datasets.driving.driving import DrivIngAdapter
 from autonomy_datasets.datasets.fzi_aura.fzi_aura import FziAuraAdapter
@@ -45,6 +46,7 @@ class TestDatasetAdapterVersions(unittest.TestCase):
             TumTrafficAdapter,
             ZenseactOpenDatasetAdapter,
             FziAuraAdapter,
+            CustomRosbagsAdapter,
         ):
             with self.subTest(adapter=adapter.__name__):
                 self.assertNotEqual(adapter.VERSION, DatasetAdapter.VERSION, "adapter does not declare its own version")

@@ -6,14 +6,12 @@ import os
 import shutil
 import threading
 import time
-from typing import Any, cast, Optional, Union
+from typing import Any, Callable, cast, Optional, Union
 
 import rclpy
 import rclpy.exceptions
 from ament_index_python import get_package_share_directory
-from autonomy_datasets_msgs.msg import ObjectListMetaInfo
 from autonomy_datasets_msgs.srv import RequestSamples
-from perception_msgs.msg import EgoData, ObjectList
 from rcl_interfaces.msg import FloatingPointRange, IntegerRange, ParameterDescriptor, SetParametersResult
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -21,12 +19,11 @@ from rclpy.node import Node
 from rclpy.publisher import Publisher
 from rclpy.qos import DurabilityPolicy, Duration, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import serialize_message
-from rosgraph_msgs.msg import Clock
-from sensor_msgs.msg import CameraInfo, Image, PointCloud2
-from tf2_msgs.msg import TFMessage
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
-from .datasets.dataset import DatasetAdapter
+from .datasets.compression import decompression
+from .datasets.custom_rosbags.custom_rosbags import CustomRosbagsAdapter
+from .datasets.dataset import DatasetAdapter, sample_messages
 from .datasets.driving.driving import (
     DrivIngAdapter,
 )
@@ -54,11 +51,16 @@ from .datasets.rosbag.s3 import join_s3_uri, S3Storage, split_s3_uri
 from .datasets.topic_filter import TopicFilter
 from .datasets.truckscenes.truckscenes import TruckScenesAdapter
 from .datasets.tum_traffic.tum_traffic import TumTrafficAdapter
-from .datasets.utils import DatasetLogger
+from .datasets.utils import DatasetLogger, message_class
 from .datasets.waymo_open_dataset.waymo_open_dataset import WaymoOpenDatasetAdapter
 from .datasets.zenseact_open_dataset.zenseact_open_dataset import ZenseactOpenDatasetAdapter
 from .playback_control import format_sample_ids, PlaybackController
 from .scene_progress import SceneProgress
+
+# Messages a publisher queues for its subscribers until they have received them. A sample holding more
+# messages of a topic waits for the queued ones to be received before publishing further ones, see
+# AutonomyDatasets._publish(), so that the depth only bounds the messages in flight, not those of a sample.
+PUBLISHER_QUEUE_DEPTH = 10
 
 # Lanelet2 map without any primitive, published while the map origin is switched between scenes.
 BLANK_MAP_CONTENTS = '<?xml version="1.0" encoding="UTF-8"?>\n<osm version="0.6" generator="autonomy_datasets"/>\n'
@@ -73,6 +75,7 @@ DATASET_ADAPTERS = {
     "tum_traffic": TumTrafficAdapter,
     "zenseact_open_dataset": ZenseactOpenDatasetAdapter,
     "fzi_aura": FziAuraAdapter,
+    "custom_rosbags": CustomRosbagsAdapter,
 }
 
 # Parameters that do not change the generated samples, which are therefore not stored with the
@@ -104,11 +107,47 @@ PARAMETERS_NOT_CHANGING_SAMPLES = frozenset(
 )
 
 
+def message_type_of_topic(topic: str) -> str:
+    """Returns the message type of a topic named by the naming scheme of the datasets.
+
+    Args:
+        topic: Name of the topic, e.g. 'camera_01/image_raw'.
+
+    Returns:
+        Message type of the topic, e.g. 'sensor_msgs/msg/Image'.
+
+    Raises:
+        ValueError: If the topic's name does not follow the naming scheme.
+    """
+    if topic == "/clock":
+        return "rosgraph_msgs/msg/Clock"
+    if topic == "ego_data":
+        return "perception_msgs/msg/EgoData"
+    if topic in ("/tf_static", "/tf"):
+        return "tf2_msgs/msg/TFMessage"
+    # checked before "object_list", as meta info topics are nested below them
+    if is_meta_info_topic(topic):
+        return "autonomy_datasets_msgs/msg/ObjectListMetaInfo"
+    if "object_list" in topic:
+        return "perception_msgs/msg/ObjectList"
+    if "image_raw" in topic:
+        return "sensor_msgs/msg/Image"
+    if "camera_info" in topic:
+        return "sensor_msgs/msg/CameraInfo"
+    if "lidar" in topic or "radar" in topic:
+        return "sensor_msgs/msg/PointCloud2"
+    raise ValueError(
+        f"Topic '{topic}' does not match expected patterns for object lists, camera data, or point clouds, "
+        "and its dataset adapter declares no message type for it"
+    )
+
+
 class AutonomyDatasets(Node):
     """ROS node for publishing autonomy datasets to ROS topics and optionally writing to rosbag files.
 
     Supports multiple dataset formats including Waymo Open Dataset, nuScenes, DrivIng, NVIDIA PhysicalAI AV Dataset,
-    and rosbag replay. Publishing of samples is controlled by other nodes via the 'request_samples' service.
+    datasets generated from custom rosbags, and rosbag replay. Publishing of samples is controlled by other nodes via
+    the 'request_samples' service.
     """
 
     def __init__(self):
@@ -549,6 +588,39 @@ class AutonomyDatasets(Node):
                 description="Overpass API endpoint the OpenStreetMap roads of the FZI-AURA Lanelet2 maps are fetched from",
                 default="https://overpass-api.de/api/interpreter",
             )
+        elif self.dataset == "custom_rosbags":
+            self.custom_rosbags_sample_period_seconds = self.declare_and_load_parameter(
+                name="custom_rosbags_sample_period_seconds",
+                param_type=rclpy.Parameter.Type.DOUBLE,
+                description="period of the samples of the custom rosbags in seconds; the messages received within "
+                "a period are published as one sample, timestamped at the end of the period",
+                default=0.1,
+                from_value=0.001,
+                to_value=60.0,
+            )
+            self.custom_rosbags_rosbag_duration_seconds = self.declare_and_load_parameter(
+                name="custom_rosbags_rosbag_duration_seconds",
+                param_type=rclpy.Parameter.Type.DOUBLE,
+                description="duration of each rosbag scene a custom rosbag is split into in seconds; "
+                "0.0 converts each custom rosbag into a single scene",
+                default=20.0,
+                from_value=0.0,
+                to_value=3600.0,
+            )
+            self.custom_rosbags_use_recorded_clock = self.declare_and_load_parameter(
+                name="custom_rosbags_use_recorded_clock",
+                param_type=rclpy.Parameter.Type.BOOL,
+                description="whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. "
+                "in simulation, by the recorded clock instead of by the receive timestamps of the messages",
+                default=True,
+            )
+            self.custom_rosbags_topic_remappings = self.declare_and_load_parameter(
+                name="custom_rosbags_topic_remappings",
+                param_type=rclpy.Parameter.Type.STRING_ARRAY,
+                description="remappings of recorded topics of the custom rosbags to the topics they are published on, "
+                "e.g. '/localization/ego_data:=ego_data'",
+                default=[],
+            )
         else:
             pass
 
@@ -751,6 +823,11 @@ class AutonomyDatasets(Node):
         for topic in ("/tf_static", "/tf"):
             if self.topic_filter(topic):
                 self.data_publishers[topic] = None
+        # publisher of the decompressed messages of each topic of compressed images or point clouds, which
+        # are stored compressed, with the function decompressing them, by the topic of the compressed messages
+        self.decompressed_publishers: dict[str, tuple[Publisher, Callable[[Any], Any]]] = {}
+        # topics of compressed messages that could not be decompressed, which is reported once per topic
+        self._undecompressable_topics: set[str] = set()
 
         # rosbag writer will be initalized in publish_data()
         self.rosbag_writer = None
@@ -934,6 +1011,14 @@ class AutonomyDatasets(Node):
         self._close_rosbag_writer()
         super().destroy_node()
 
+    def _publishers_of(self, topic: str) -> list[Publisher]:
+        """Return the publishers of a topic of the dataset, including the one of its decompressed messages, if any."""
+        publisher = self.data_publishers[topic]
+        assert publisher is not None
+        if topic in self.decompressed_publishers:
+            return [publisher, self.decompressed_publishers[topic][0]]
+        return [publisher]
+
     def _get_connected_subscriber_names(self, topic: str) -> list[str]:
         """Return connected subscriber node names for a topic."""
         subscriber_names = []
@@ -948,15 +1033,77 @@ class AutonomyDatasets(Node):
     def _log_publisher_connection_overview(self):
         """Log published topics and currently connected subscriber nodes."""
         self.get_logger().info("Published topic connection overview:")
-        for topic, publisher in self.data_publishers.items():
-            assert publisher is not None
-            resolved_topic = publisher.topic_name
-            subscriber_names = self._get_connected_subscriber_names(resolved_topic)
-            if subscriber_names:
-                subscribers = ", ".join(f"✓ {name}" for name in subscriber_names)
-                self.get_logger().info(f"  {resolved_topic}: {subscribers}")
-            else:
-                self.get_logger().info(f"  {resolved_topic}: waiting for subscribers")
+        for topic in self.data_publishers:
+            for publisher in self._publishers_of(topic):
+                resolved_topic = publisher.topic_name
+                subscriber_names = self._get_connected_subscriber_names(resolved_topic)
+                if subscriber_names:
+                    subscribers = ", ".join(f"✓ {name}" for name in subscriber_names)
+                    self.get_logger().info(f"  {resolved_topic}: {subscribers}")
+                else:
+                    self.get_logger().info(f"  {resolved_topic}: waiting for subscribers")
+
+    def _create_decompressed_publisher(self, topic: str, message_type: str, qos_profile: QoSProfile):
+        """Create the publisher of the decompressed messages of a topic of compressed images or point clouds.
+
+        The messages are published decompressed on the topic named without the transport, e.g. on
+        '/camera/image' for '/camera/image/compressed' or on '/lidar/points' for '/lidar/points/cloudini',
+        unless that topic is published itself, see :func:`decompression`.
+        """
+        try:
+            topic_decompression = decompression(topic, message_type)
+        except ValueError as error:
+            self.get_logger().warn(f"Publishing '{topic}' only compressed, as {error}")
+            return
+        if topic_decompression is None:
+            return
+        published_topics = {self.resolve_topic_name(published_topic) for published_topic in self.data_publishers}
+        if self.resolve_topic_name(topic_decompression.topic) in published_topics:
+            return
+        publisher = self.create_publisher(topic_decompression.message_class, topic_decompression.topic, qos_profile=qos_profile)
+        self.decompressed_publishers[topic] = (publisher, topic_decompression.decompress)
+        self.get_logger().info(f"Publishing '{topic}' also decompressed on '{publisher.topic_name}' while it has subscribers")
+
+    def _publish(self, topic: str, message: Any, index: int):
+        """Publish a message of a topic of a sample, and its decompressed message, if any.
+
+        A publisher queues only the latest messages its subscribers have not received yet, so that
+        publishing more messages than its queue holds, e.g. the messages a sample holds of an IMU,
+        would drop the earlier ones. Before publishing more of them, the queued messages are waited
+        for to be received, for at most a second, so that no message of a sample is dropped.
+
+        Args:
+            topic: Topic of the message.
+            message: Message to publish.
+            index: Index of the message among the messages of the topic the sample holds.
+        """
+        publishers = self._publishers_of(topic)
+        for publisher in publishers:
+            qos_profile = publisher.qos_profile
+            queue_full = qos_profile.history == HistoryPolicy.KEEP_LAST and index > 0 and index % qos_profile.depth == 0
+            if queue_full and publisher.get_subscription_count() > 0:
+                publisher.wait_for_all_acked(Duration(seconds=1.0))
+        publishers[0].publish(message)
+        if topic in self.decompressed_publishers:
+            self._publish_decompressed(topic, message)
+
+    def _publish_decompressed(self, topic: str, message: Any):
+        """Publish a message of a topic of compressed images or point clouds decompressed, if its topic has subscribers."""
+        publisher, decompress = self.decompressed_publishers[topic]
+        # messages are only decompressed for subscribers, as decompressing a message takes milliseconds
+        if publisher.get_subscription_count() == 0:
+            return
+        try:
+            decompressed = decompress(message)
+        except ValueError as error:
+            if topic not in self._undecompressable_topics:
+                self._undecompressable_topics.add(topic)
+                self.get_logger().warn(
+                    f"Messages of '{topic}' that cannot be decompressed, e.g. as their data is corrupt, are not "
+                    f"published on '{publisher.topic_name}': {error}"
+                )
+            return
+        publisher.publish(decompressed)
 
     def create_dataset_adapter(self, stored_scene_ids: set[str]) -> DatasetAdapter:
         """Create the adapter generating the samples of the dataset from its raw data.
@@ -1060,6 +1207,18 @@ class AutonomyDatasets(Node):
                 generate_lanelet2_map=self.publish_lanelet2_map,
                 lanelet2_lane_width=self.fzi_aura_lanelet2_lane_width,
                 overpass_url=self.fzi_aura_overpass_url,
+            )
+        elif self.dataset == "custom_rosbags":
+            return CustomRosbagsAdapter(
+                data_publishers=self.data_publishers,
+                topic_filter=self.topic_filter,
+                dataset_root_dir=self.dataset_path,
+                split=self.dataset_split,
+                sample_period_seconds=self.custom_rosbags_sample_period_seconds,
+                rosbag_duration_seconds=self.custom_rosbags_rosbag_duration_seconds,
+                use_recorded_clock=self.custom_rosbags_use_recorded_clock,
+                topic_remappings=self.custom_rosbags_topic_remappings,
+                stored_scene_ids=stored_scene_ids,
             )
         else:
             self.get_logger().fatal(f"Unsupported dataset: {self.dataset}")
@@ -1185,39 +1344,12 @@ class AutonomyDatasets(Node):
             # create ros publishers for all topic keys in self.data_publishers
             for topic, publisher in self.data_publishers.items():
                 if publisher is None:
-                    if topic == "/clock":
-                        msg_type = Clock
-                        msg_type_str = "rosgraph_msgs/msg/Clock"
-                    elif topic == "ego_data":
-                        msg_type = EgoData
-                        msg_type_str = "perception_msgs/msg/EgoData"
-                    elif topic == "/tf_static":
-                        msg_type = TFMessage
-                        msg_type_str = "tf2_msgs/msg/TFMessage"
-                    elif topic == "/tf":
-                        msg_type = TFMessage
-                        msg_type_str = "tf2_msgs/msg/TFMessage"
-                    elif is_meta_info_topic(topic):
-                        # checked before "object_list", as meta info topics are nested below them
-                        msg_type = ObjectListMetaInfo
-                        msg_type_str = "autonomy_datasets_msgs/msg/ObjectListMetaInfo"
-                    elif "object_list" in topic:
-                        msg_type = ObjectList
-                        msg_type_str = "perception_msgs/msg/ObjectList"
-                    elif "image_raw" in topic:
-                        msg_type = Image
-                        msg_type_str = "sensor_msgs/msg/Image"
-                    elif "camera_info" in topic:
-                        msg_type = CameraInfo
-                        msg_type_str = "sensor_msgs/msg/CameraInfo"
-                    elif "lidar" in topic or "radar" in topic:
-                        msg_type = PointCloud2
-                        msg_type_str = "sensor_msgs/msg/PointCloud2"
-                    else:
-                        raise ValueError(
-                            f"Topic '{topic}' does not match expected patterns for object lists, camera data, or point clouds; "
-                            "defaulting to PointCloud2 message type"
-                        )
+                    # the type of a topic is declared by the adapter, e.g. of a topic converted from a
+                    # recorded rosbag, or else derived from the topic's name
+                    msg_type_str = dataset_handler.topic_types.get(topic) or message_type_of_topic(topic)
+                    msg_type = message_class(msg_type_str)
+                    if msg_type is None:
+                        raise RuntimeError(f"Message type '{msg_type_str}' of topic '{topic}' is not installed")
 
                     # create topic in rosbag
                     self.rosbag_topics[topic] = msg_type_str
@@ -1227,16 +1359,14 @@ class AutonomyDatasets(Node):
                     elif topic == "/tf":
                         self.data_publishers[topic] = self.tf_broadcaster.pub_tf
                     else:
-                        self.data_publishers[topic] = self.create_publisher(
-                            msg_type,
-                            topic,
-                            qos_profile=QoSProfile(
-                                reliability=ReliabilityPolicy.RELIABLE,
-                                durability=DurabilityPolicy.VOLATILE,
-                                history=HistoryPolicy.KEEP_LAST,
-                                depth=1,
-                            ),
+                        qos_profile = QoSProfile(
+                            reliability=ReliabilityPolicy.RELIABLE,
+                            durability=DurabilityPolicy.VOLATILE,
+                            history=HistoryPolicy.KEEP_LAST,
+                            depth=PUBLISHER_QUEUE_DEPTH,
                         )
+                        self.data_publishers[topic] = self.create_publisher(msg_type, topic, qos_profile=qos_profile)
+                        self._create_decompressed_publisher(topic, msg_type_str, qos_profile)
                     publisher = self.data_publishers[topic]
                     if publisher is None:
                         raise RuntimeError(f"Failed to create publisher for topic '{topic}'")
@@ -1252,7 +1382,14 @@ class AutonomyDatasets(Node):
                     for topic, publisher in self.data_publishers.items():
                         assert publisher is not None
                         resolved_topic = publisher.topic_name
-                        subscriber_names = self._get_connected_subscriber_names(resolved_topic)
+                        # compressed messages are also received by the subscribers of their decompressed messages
+                        subscriber_names = sorted(
+                            {
+                                name
+                                for topic_publisher in self._publishers_of(topic)
+                                for name in self._get_connected_subscriber_names(topic_publisher.topic_name)
+                            }
+                        )
                         connection_snapshot.append((resolved_topic, tuple(subscriber_names)))
                         if not subscriber_names:
                             all_connected = False
@@ -1310,32 +1447,32 @@ class AutonomyDatasets(Node):
                                 write_rosbag_map(bag_uri, map_contents, map_origin_lat, map_origin_lon)
                                 self.get_logger().info(f"Stored map of scene alongside rosbag '{self.rosbag_uri}'")
 
-                    # publish sample data
+                    # publish sample data; a sample may hold several messages of a topic, which are
+                    # published and written in their order
                     for topic, publisher in self.data_publishers.items():
                         assert publisher is not None
-                        if topic not in sample:
-                            continue
-                        msg = sample[topic]
-                        if self.publish_samples and publish_sample:
-                            publisher.publish(msg)
-                        if write_rosbag_this_pass:
-                            assert self.rosbag_writer is not None
-                            timestamp_ns = sample["/clock"].clock.sec * 1_000_000_000 + sample["/clock"].clock.nanosec
-                            self.rosbag_writer.write(
-                                topic,
-                                cast(Any, serialize_message(msg)),
-                                timestamp_ns,
-                            )
+                        for index, msg in enumerate(sample_messages(sample, topic)):
+                            if self.publish_samples and publish_sample:
+                                self._publish(topic, msg, index)
+                            if write_rosbag_this_pass:
+                                assert self.rosbag_writer is not None
+                                self.rosbag_writer.write(
+                                    topic,
+                                    cast(Any, serialize_message(msg)),
+                                    current_clock_ns,
+                                )
 
                     if self.wait_for_ack and self.publish_samples and publish_sample:
                         self.get_logger().debug("Waiting for all subscribers to acknowledge receipt of message...")
                         all_acknowledged = False
                         while not all_acknowledged:
                             all_acknowledged = True
-                            for topic, publisher in self.data_publishers.items():
-                                assert publisher is not None
-                                if publisher.get_subscription_count() > 0:
-                                    all_acknowledged = all_acknowledged and publisher.wait_for_all_acked(Duration(seconds=1.0))
+                            for topic in self.data_publishers:
+                                for publisher in self._publishers_of(topic):
+                                    if publisher.get_subscription_count() > 0:
+                                        all_acknowledged = all_acknowledged and publisher.wait_for_all_acked(
+                                            Duration(seconds=1.0)
+                                        )
                         self.get_logger().debug("All subscribers acknowledged receipt of message")
 
                     # reported after the acknowledgement, so that a request is only answered once

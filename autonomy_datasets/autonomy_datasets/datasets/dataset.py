@@ -2,9 +2,32 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from autonomy_datasets.datasets.meta_info import meta_info_topic
+
+
+def add_sample_message(sample: Dict[str, Any], topic: str, message: Any) -> None:
+    """Adds a message of a topic to a sample, collecting several messages of the same topic in a list.
+
+    A sample usually holds one message per topic. It holds several if a topic is published faster
+    than samples are taken, e.g. an IMU recorded in a rosbag, which are published in the order
+    they were added.
+    """
+    if topic not in sample:
+        sample[topic] = message
+    elif isinstance(sample[topic], list):
+        sample[topic].append(message)
+    else:
+        sample[topic] = [sample[topic], message]
+
+
+def sample_messages(sample: Dict[str, Any], topic: str) -> List[Any]:
+    """Returns the messages of a topic held by a sample in the order they are published, see :func:`add_sample_message`."""
+    if topic not in sample:
+        return []
+    messages = sample[topic]
+    return messages if isinstance(messages, list) else [messages]
 
 
 class DatasetAdapter(ABC):
@@ -43,13 +66,22 @@ class DatasetAdapter(ABC):
         self.stored_scene_ids = frozenset(stored_scene_ids or ())
         self.version = self.VERSION
         self.release_notes = self.RELEASE_NOTES
+        # message type of each registered topic whose type is declared by the adapter, e.g.
+        # 'sensor_msgs/msg/Imu'; the type of the other topics is derived from their names
+        self.topic_types: Dict[str, str] = {}
 
-    def register_topic(self, topic: str) -> bool:
+    def register_topic(self, topic: str, message_type: Optional[str] = None) -> bool:
         """Registers a topic the adapter provides for publishing, unless the topic filter rejects it.
 
         The publisher of a registered topic is created by the node; the adapter adds messages to
         its samples only for the topics it has registered, and skips loading the data of the
         others where possible.
+
+        Args:
+            topic: Name of the topic.
+            message_type: Message type of the topic, e.g. 'sensor_msgs/msg/Imu'; derived from the
+                topic's name if not given, which requires the name to follow the naming scheme of
+                the datasets, e.g. 'camera_01/image_raw'.
 
         Returns:
             Whether the topic is published.
@@ -57,6 +89,8 @@ class DatasetAdapter(ABC):
         if not self.topic_filter(topic):
             return False
         self.data_publishers.setdefault(topic, None)
+        if message_type is not None:
+            self.topic_types[topic] = message_type
         return True
 
     def register_topics(self, topics: Iterable[str]) -> bool:
@@ -96,7 +130,9 @@ class DatasetAdapter(ABC):
         """Generate samples from the dataset as ROS messages.
 
         A sample holds the topics it carries data for; a topic a sample leaves out is neither
-        published nor written to the rosbag for that sample.
+        published nor written to the rosbag for that sample. A topic maps to a message, or to a
+        list of messages if the sample holds several messages of the topic, see
+        :func:`add_sample_message`.
 
         Yields:
             Tuples of (sample_index, sample_dict) where sample_dict maps

@@ -24,6 +24,7 @@ from perception_msgs.msg import EgoData, ObjectList
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
+from rosidl_runtime_py.utilities import get_message
 from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from tf2_msgs.msg import TFMessage
 
@@ -45,6 +46,21 @@ TYPE_MAP = {
     "sensor_msgs/msg/CameraInfo": CameraInfo,
     "sensor_msgs/msg/PointCloud2": PointCloud2,
 }
+
+
+def message_class_of(type_str):
+    """Return the python class of a message type string, or None if the type is not installed.
+
+    Datasets generated from custom rosbags publish topics of any installed message type besides the
+    types of ``TYPE_MAP``.
+    """
+    if type_str in TYPE_MAP:
+        return TYPE_MAP[type_str]
+    try:
+        return get_message(type_str)
+    except (AttributeError, ImportError, ValueError):
+        return None
+
 
 DISCOVERY_TIMEOUT_S = 180.0
 MESSAGE_TIMEOUT_S = 180.0
@@ -214,9 +230,9 @@ class DatasetNodeTestBase(unittest.TestCase):
 
         # 3. The advertised message type must match the expected type for each topic.
         for topic, expected_type in expected_topics.items():
-            self.assertIn(advertised[topic], TYPE_MAP, f"Unexpected message type for '{topic}'")
+            self.assertIsNotNone(message_class_of(advertised[topic]), f"Unexpected message type for '{topic}'")
             self.assertIs(
-                TYPE_MAP[advertised[topic]],
+                message_class_of(advertised[topic]),
                 expected_type,
                 f"Topic '{topic}' has type '{advertised[topic]}', expected {expected_type.__name__}",
             )
@@ -242,7 +258,7 @@ class DatasetNodeTestBase(unittest.TestCase):
             return callback
 
         for topic, type_str in advertised.items():
-            subscriptions.append(self.node.create_subscription(TYPE_MAP[type_str], topic, make_callback(topic), qos))
+            subscriptions.append(self.node.create_subscription(message_class_of(type_str), topic, make_callback(topic), qos))
 
         try:
             # 5. Wait until a message has been received on every requested topic.

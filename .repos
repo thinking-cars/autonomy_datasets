@@ -7,6 +7,11 @@ repositories:
     type: git
     url: https://github.com/ika-rwth-aachen/perception_interfaces.git
     version: v1.1.0
+  # route_planning_msgs and trajectory_planning_msgs of custom rosbags
+  planning_interfaces:
+    type: git
+    url: https://github.com/ika-rwth-aachen/planning_interfaces.git
+    version: v1.2.1
   # remove once [https://github.com/teamspatzenhirn/rviz_2d_overlay_plugins/issues/27] is solved
   rviz_2d_overlay_plugins:
     type: git

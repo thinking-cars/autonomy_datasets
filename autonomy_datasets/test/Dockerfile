@@ -13,6 +13,8 @@ FROM alpine:3.24
 
 # add raw dataset files excluding non-relevant files
 COPY --exclude=*/bags \
+     --exclude=*/.cache \
+     --exclude=fzi_aura/chunks \
      --exclude=fzi_aura/scenes/* \
      --exclude=!fzi_aura/scenes/2025-06-13-07-09-37_75 \
      --exclude=nuscenes/sweeps \

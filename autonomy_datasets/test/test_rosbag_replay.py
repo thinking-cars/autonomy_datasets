@@ -103,6 +103,10 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         # the sample infos list the topics by their resolved names, also those stored relative
         return {"/" + topic.lstrip("/"): count for topic, count in stored_counts.items()}
 
+    def _expected_first_clock(self, bag_path):
+        """Return (sec, nanosec) of the first sample replayed from a rosbag, by default of its first ``/clock`` message."""
+        return self._first_clock_in_bag(bag_path)
+
     def _count_messages(self, topics):
         """Subscribe to topics, returning the number of messages received on each, which grows as they are received."""
         counts = dict.fromkeys(topics, 0)
@@ -118,10 +122,10 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             self.addCleanup(self.node.destroy_subscription, subscription)
         return counts
 
-    def _collect_sample_infos(self):
+    def _collect_sample_infos(self, topic=SAMPLE_INFO_TOPIC):
         """Subscribe to the sample info, returning the received sample infos, which grow as they are received."""
         sample_infos = []
-        subscription = self.node.create_subscription(SampleInfo, SAMPLE_INFO_TOPIC, sample_infos.append, REPLAY_QOS)
+        subscription = self.node.create_subscription(SampleInfo, topic, sample_infos.append, REPLAY_QOS)
         self.addCleanup(self.node.destroy_subscription, subscription)
         return sample_infos
 
@@ -293,7 +297,7 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
 
         bags = self._find_bags()
         self.assertTrue(bags, msg=f"First run recorded no rosbag in '{bags_dir}'")
-        recorded_first_clock = self._first_clock_in_bag(bags[0])
+        recorded_first_clock = self._expected_first_clock(bags[0])
         self.assertIsNotNone(recorded_first_clock, msg="Recorded rosbag contains no /clock messages")
 
         # The scene's map is stored next to the rosbag, as it is no topic but a set of parameters.
@@ -367,15 +371,16 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             # the replayed messages have been received, but their callbacks may not have been called yet
             self._spin_until(lambda: replayed_counts == expected_counts, LOG_FLUSH_TIMEOUT_S)
             self.assertEqual(replayed_counts, expected_counts, msg="Replay did not publish every stored message")
-            # one sample info per replayed sample, listing every stored message with its header
-            num_samples = stored_counts["/clock"]
+            # one sample info per replayed sample, listing the topic and header of each of its messages
+            listed_counts = self._expected_listed_counts(stored_counts)
+            num_samples = listed_counts["/clock"]
             self._spin_until(lambda: len(sample_infos) == num_samples, LOG_FLUSH_TIMEOUT_S)
             self.assertEqual([info.sample_id for info in sample_infos], list(range(num_samples)))
             self.assertTrue(all(len(info.headers) == len(info.topics) for info in sample_infos))
             self.assertEqual(
                 collections.Counter(topic for info in sample_infos for topic in info.topics),
-                collections.Counter(self._expected_listed_counts(stored_counts)),
-                msg="Sample infos do not list every replayed message",
+                collections.Counter(listed_counts),
+                msg="Sample infos do not list the messages of the replayed samples",
             )
         self._terminate_launch(replay_proc)
 
@@ -546,7 +551,8 @@ CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG = """\
   ros__parameters:
     dataset: custom_rosbags
     dataset_split: test_drive
-    custom_rosbags_sample_period_seconds: 0.1
+    sample_trigger: period
+    sample_period_seconds: 0.1
     custom_rosbags_rosbag_duration_seconds: 1.0
     custom_rosbags_topic_remappings: ["/localization/ego_data:=ego_data"]
 """
@@ -626,12 +632,81 @@ class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
         return super()._expected_message_count(topic, stored_counts)
 
     def _expected_listed_counts(self, stored_counts):
-        """Sample infos also list the messages published decompressed."""
+        """Samples are built at 10 Hz from the stored messages, and also list the messages published decompressed."""
+        num_samples = DURATION_NS // 100_000_000 + 1
         return {
             **super()._expected_listed_counts(stored_counts),
+            "/clock": num_samples,
+            # every sample holds the static transforms, which are received after the first one
+            "/tf_static": num_samples - 1,
             CAMERA_TOPIC: self._expected_message_count(CAMERA_TOPIC, stored_counts),
             LIDAR_TOPIC: self._expected_message_count(LIDAR_TOPIC, stored_counts),
         }
+
+    def _expected_first_clock(self, bag_path):
+        """The rosbags store no ``/clock`` message, as the first sample is only built on replay at the first received message."""
+        self.assertIsNone(self._first_clock_in_bag(bag_path), msg="A recording provides no samples to store")
+        return divmod(START_NS, 1_000_000_000)
+
+    def _publish_all_samples(self, sample_info_topic=SAMPLE_INFO_TOPIC, param_overrides=None, **launch_arguments):
+        """Run the node until it has published all samples, returning their sample infos and the output of the node."""
+        subscriptions = [
+            self.node.create_subscription(message_type, topic, lambda _: None, REPLAY_QOS)
+            for topic, message_type in self.ROUNDTRIP_TOPICS.items()
+        ]
+        sample_infos = self._collect_sample_infos(sample_info_topic)
+        log_path = self._temp_log()
+        proc = self._launch(
+            log_path=log_path, config=self._write_temp_config(), param_overrides=param_overrides, **launch_arguments
+        )
+        finished = self._spin_until(lambda: "Finished publishing all samples" in self._read(log_path), RECORD_TIMEOUT_S)
+        self.assertTrue(finished, msg=f"Node did not finish in time:\n{self._read(log_path)}")
+        # the callbacks of the messages received last may not have been called yet
+        self._spin_until(lambda: False, 1.0)
+        self._terminate_launch(proc)
+        for subscription in subscriptions:
+            self.node.destroy_subscription(subscription)
+        # a copy, as the sample infos of later runs are received as well
+        return list(sample_infos), self._read(log_path)
+
+    def test_replays_other_samples_from_the_same_rosbags(self):
+        """The samples are configured when replaying the rosbags, without generating them again."""
+        self.addCleanup(self._remove_recorded_bags)
+        generate = {"write_rosbag": "true", "overwrite_rosbag": "true"}
+        replay = {"write_rosbag": "false", "overwrite_rosbag": "false"}
+
+        # the run generating the rosbags publishes the same samples as the one replaying them
+        generated_infos, generate_output = self._publish_all_samples(**generate)
+        self.assertNotIn("replaying instead of generating", generate_output)
+        replayed_infos, replay_output = self._publish_all_samples(**replay)
+        self.assertIn("replaying instead of generating", replay_output)
+        self.assertEqual(len(generated_infos), DURATION_NS // 100_000_000 + 1)
+        self.assertEqual(replayed_infos, generated_infos)
+
+        # one sample per lidar scan, holding the latest ego data only
+        sampling = {
+            "sample_trigger": "reference_topic",
+            "sample_reference_topic": "/sensors/lidar",
+            "sample_topic_policies": "/ego_data: {mode: latest}\n/ego_dta: {mode: latest}",
+        }
+        # the sample info is published next to the sample request service, also if that is remapped
+        lidar_infos, lidar_output = self._publish_all_samples(
+            sample_info_topic="/benchmark/sample_info",
+            param_overrides=sampling,
+            request_samples="/benchmark/request_samples",
+            **replay,
+        )
+        self.assertIn("replaying instead of generating", lidar_output)
+        self.assertNotIn("were generated with other parameters", lidar_output)
+        self.assertIn("The policy of topic '/ego_dta' in 'sample_topic_policies' matches no published topic", lidar_output)
+        self.assertEqual(len(lidar_infos), DURATION_NS // 100_000_000)
+        for info in lidar_infos:
+            self.assertEqual(info.topics.count("/sensors/lidar"), 1)
+            self.assertEqual(info.topics.count("/ego_data"), 1)
+            lidar_stamp_ns = stamp_ns(info.headers[info.topics.index("/sensors/lidar")].stamp)
+            ego_stamp_ns = stamp_ns(info.headers[info.topics.index("/ego_data")].stamp)
+            self.assertEqual(stamp_ns(info.header.stamp), lidar_stamp_ns)
+            self.assertLess(lidar_stamp_ns - ego_stamp_ns, 20_000_000)
 
     def _assert_replayed(self, bag_path, first_messages):
         """The rosbags store the recorded images and point clouds compressed, which are replayed decompressed as well."""

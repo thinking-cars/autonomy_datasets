@@ -66,6 +66,41 @@ takes a few milliseconds, e.g. about 2 ms for a JPEG image of 1280x720 pixels an
 Cloudini point cloud of 131,072 points. With `wait_for_ack:=true`, a subscriber of either topic
 counts as a subscriber of the messages.
 
+##### Building Samples
+
+Rosbags store the messages of a dataset at the rates the dataset provides them at. Which of them form a sample is decided when they are published, so that the same rosbags are replayed as different samples without generating them again, for all datasets alike. The pass generating the rosbags publishes the same samples as the ones replaying them.
+
+`sample_trigger` selects when a sample is taken:
+
+- `dataset`: for each sample the dataset provides, e.g. each annotated keyframe. This is the default, except for custom rosbags, which provide no samples. Messages a dataset provides between two samples, e.g. ego data of a higher rate, are part of the later one.
+- `period`: at every multiple of `sample_period_seconds`. A sample is stamped with the end of its period. This is the default of custom rosbags.
+- `reference_topic`: for each message of `sample_reference_topic`, e.g. each scan of a lidar.
+
+A sample holds no message that is newer than its stamp on `/clock`. `sample_topic_policies` selects which of the older ones it holds, as a YAML mapping of the published topics to their policies, and of `default` to the policy of all others:
+
+- `mode: all`: all messages since the previous sample. This is the default.
+- `mode: latest`: the latest message, also if it was already part of the previous sample.
+- `mode: last_n`: the latest `n` messages, also if they were already part of the previous sample.
+- `max_age`: leaves out messages that are older than this number of seconds at the stamp of the sample.
+
+```yaml
+/**/*:
+  ros__parameters:
+    # a sample per scan of the top lidar, with the latest ego data and the last five IMU messages
+    sample_trigger: reference_topic
+    sample_reference_topic: lidar_01/point_cloud
+    sample_topic_policies: |
+      default: {mode: all}
+      ego_data: {mode: latest, max_age: 0.1}
+      /imu/data: {mode: last_n, n: 5, max_age: 0.5}
+```
+
+- With a topic of the mode `latest` or `last_n`, the trigger `period` also takes a sample in periods without any message, so that missing data is noticed, even if all messages have exceeded their `max_age`. No samples are taken in gaps longer than `sample_max_gap_seconds`, e.g. while a recording was paused, or if a recorded clock jumps. With the mode `all` only, periods without a message are skipped.
+- The transforms of `/tf` are spread over the messages of several broadcasters, so that `default` is not applied to it: a sample holds all its messages, unless it has a policy of its own. Every sample holds the latest message of `/tf_static`, which accepts no policy.
+- The message of a topic recorded from a latched publisher, e.g. a map, is part of the first sample after it was received, however old it is, and thereby of the first sample of every scene.
+- Each scene is sampled on its own, so that replaying selected scenes publishes the same samples of them as replaying all: no messages are retained from the previous scene.
+- Messages are sampled by the times they are stored at, i.e. the times of the samples of a dataset, or the receive times of a custom rosbag. Sampling them by their header stamps is not implemented (see [issue](https://github.com/thinking-cars/autonomy_datasets/issues/57)).
+
 ##### Sample Info
 
 As the messages of a sample may keep differing header stamps, the node publishes an `autonomy_datasets_msgs/msg/SampleInfo` after the messages of each sample: its ID, scene ID and stamp, and the topic and header of each of its messages, including the ones published decompressed, by which subscribers assign the messages they receive to the sample. It is published on `~/sample_info`, i.e. on `/datasets/sample_info` by default.
@@ -168,6 +203,12 @@ flowchart LR
 | `replay_only` | `bool` | `false` | whether to only replay existing rosbags, which does not require the raw data of the dataset |
 | `wait_for_ack` | `bool` | `true` | whether to wait for subscriber acknowledgement after publishing |
 | `loop` | `bool` | `false` | restart from the beginning after publishing all samples |
+| `sample_trigger` | `string` | - | what triggers a sample: 'dataset' for the samples the dataset provides, 'period' for samples at a fixed period, or 'reference_topic' for a sample per message of a topic; if empty, 'dataset', or 'period' for 'custom_rosbags', which provides no samples |
+| `sample_period_seconds` | `float` | `0.1` | period in seconds of the samples of the trigger 'period', each of which is timestamped at the end of its period |
+| `sample_reference_topic` | `string` | - | published topic each message of which triggers a sample with the trigger 'reference_topic', e.g. 'lidar_01/point_cloud' |
+| `sample_topic_policies` | `string` | - | YAML mapping of published topics, and of 'default' for all others, to the policy selecting the messages of a sample: 'mode' ('all' since the previous sample, 'latest' or 'last_n'), 'n' of 'last_n' and optional 'max_age' in seconds; all messages since the previous sample if empty |
+| `sample_max_gap_seconds` | `float` | `10.0` | longest time in seconds without any message in which the trigger 'period' takes samples of the messages retained by 'latest' or 'last_n'; no samples are taken in longer gaps, e.g. of a paused recording |
+| `sample_time_basis` | `string` | `received` | time basis of the samples and message ages; only 'received', the times the messages are stored at, is implemented, as header time requires reordering |
 | `map_frame_id` | `string` | `map` | TF frame the Lanelet2 map is anchored to |
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |
@@ -204,13 +245,8 @@ flowchart LR
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
 | `fzi_aura_lanelet2_lane_width` | `float` | `3.5` | assumed lane width in meters used to synthesize the lane boundaries of OpenStreetMap roads |
 | `fzi_aura_overpass_url` | `string` | `https://overpass-api.de/api/interpreter` | Overpass API endpoint the OpenStreetMap roads of the FZI-AURA Lanelet2 maps are fetched from |
-| `custom_rosbags_time_basis` | `string` | `received` | time basis of the sample boundaries and message ages; only 'received', the receive timestamps of the messages, is implemented, as header time requires reordering |
-| `custom_rosbags_sample_trigger` | `string` | `period` | 'period' for samples at fixed boundaries, 'reference_topic' for one sample per received message of custom_rosbags_reference_topic |
-| `custom_rosbags_reference_topic` | `string` | - | published name, after remapping, of the topic whose messages trigger the samples; required by the sample trigger 'reference_topic' |
-| `custom_rosbags_topic_policies` | `string` | - | YAML mapping of 'default' and per-topic rules selecting the messages of a sample, with 'mode' ('all', 'latest' or 'last_n'), positive 'n' and optional nonnegative 'max_age' in seconds |
-| `custom_rosbags_sample_period_seconds` | `float` | `0.1` | period of the samples of the custom rosbags in seconds; the messages received within a period are published as one sample, timestamped at the end of the period |
 | `custom_rosbags_rosbag_duration_seconds` | `float` | `20.0` | duration of each rosbag scene a custom rosbag is split into in seconds; 0.0 converts each custom rosbag into a single scene |
-| `custom_rosbags_use_recorded_clock` | `bool` | `true` | whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. in simulation, by the recorded clock instead of by the receive timestamps of the messages |
+| `custom_rosbags_use_recorded_clock` | `bool` | `true` | whether to time the messages of a custom rosbag recording the '/clock' topic, e.g. in simulation, by the recorded clock instead of by their receive timestamps |
 | `custom_rosbags_topic_remappings` | `string[]` | `[]` | remappings of recorded topics of the custom rosbags to the topics they are published on, e.g. '/localization/ego_data:=ego_data' |
 
 ## Launch Files

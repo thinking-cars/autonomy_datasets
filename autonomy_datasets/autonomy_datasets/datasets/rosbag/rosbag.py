@@ -6,12 +6,11 @@ import json
 import os
 import shutil
 import tempfile
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, Optional, Tuple
 
 import rosbag2_py
 import rosbag2_py._storage as rosbag2_storage
 import yaml
-from autonomy_datasets.datasets.dataset import add_sample_message
 from autonomy_datasets.datasets.rosbag.s3 import (
     download_rosbag_infos,
     is_s3_uri,
@@ -21,7 +20,9 @@ from autonomy_datasets.datasets.rosbag.s3 import (
     S3McapReader,
     S3Storage,
 )
+from autonomy_datasets.datasets.rosbag.sampling import SampleBuilder, Sampling, TRIGGER_DATASET
 from autonomy_datasets.datasets.utils import DatasetLogger, message_class
+from rclpy.qos import DurabilityPolicy
 from rclpy.serialization import deserialize_message
 
 LOGGER = DatasetLogger("rosbag")
@@ -67,6 +68,9 @@ class IncompleteReplayError(RuntimeError):
 class RosbagReplayAdapter:
     """Dataset adapter for replaying samples from existing rosbags instead of generating new ones from raw data.
 
+    The samples are built from the messages stored in the rosbags: by default the samples the dataset
+    provides, or others, e.g. of another rate, see :mod:`~autonomy_datasets.datasets.rosbag.sampling`.
+
     Rosbags are read from the local file system or, if their paths are S3 URIs, streamed from S3.
     In both cases, only the messages of the requested topics are read.
     """
@@ -80,6 +84,7 @@ class RosbagReplayAdapter:
         topic_filter: Optional[Callable[[str], bool]] = None,
         storage: Optional[S3Storage] = None,
         require_complete_replay: bool = False,
+        sampling: Optional[Sampling] = None,
     ):
         """Initialize the adapter with existing rosbag paths and pre-register topic publishers.
 
@@ -99,6 +104,8 @@ class RosbagReplayAdapter:
                 e.g. the rosbags of explicitly selected scenes; a rosbag that is corrupted or lacks
                 its scene ID then raises :class:`IncompleteReplayError` instead of being skipped,
                 also once its data turns out to be corrupted while it is replayed.
+            sampling: Configuration of the samples built from the stored messages; the samples the
+                dataset provides if not given.
 
         Raises:
             AssertionError: If no rosbag paths are provided.
@@ -109,6 +116,7 @@ class RosbagReplayAdapter:
         self.restore_map = restore_map
         self.storage = storage
         self.require_complete_replay = require_complete_replay
+        self.sampling = sampling if sampling is not None else Sampling()
         self.current_bag_index = 0
 
         assert len(rosbag_paths) > 0, "RosbagReplayAdapter requires at least one existing bag to replay from"
@@ -157,8 +165,9 @@ class RosbagReplayAdapter:
                     else:
                         self.data_publishers[topic] = None
             else:
-                # Check if rosbag contains all requested topics (keys in self.data_publishers)
-                missing_topics = set(self.data_publishers.keys()) - bag_topics
+                # Check if rosbag contains all requested topics (keys in self.data_publishers), except for '/clock', which
+                # is published with every sample, while only rosbags of datasets that provide samples store it
+                missing_topics = set(self.data_publishers.keys()) - bag_topics - {"/clock"}
                 if missing_topics:
                     raise ValueError(
                         f"Rosbag '{bag_path}' is missing requested topics: {missing_topics}. " f"Available topics: {bag_topics}"
@@ -258,47 +267,31 @@ class RosbagReplayAdapter:
                 LOGGER.warn(
                     f"No map stored with scene '{scene_id}', replaying without map; " "re-record the rosbags to include the map"
                 )
-            # Fields that carry scene metadata instead of message data of a single sample
-            metadata_fields = {"scene_id", *map_fields}
+            # fields of every sample that carry scene metadata instead of messages
+            scene_metadata = {"scene_id": scene_id, **map_fields}
 
-            # only the messages of the requested topics are read
+            # only the messages of the requested topics are read; '/clock' marks the samples of the dataset
             topics = {topic for topic in self.data_publishers.keys() if topic in info.topic_types}
+            if self.sampling.trigger != TRIGGER_DATASET:
+                topics.discard("/clock")
             message_count = sum(info.topic_message_counts.get(topic, 0) for topic in topics)
             try:
                 read_message_count = 0
-                last_timestamp = None
-                sample = {
-                    "scene_id": scene_id,
-                    **map_fields,
-                }
+                previous_sample_index = i
+                builder = SampleBuilder(self.sampling, info.latched_topics)
                 for topic, data, timestamp in self._read_messages(bag_path, topics):
-                    read_message_count += 1
-
-                    if topic not in self.data_publishers.keys():
+                    if topic not in topics:
                         continue  # skip topics that are not requested
-
-                    if last_timestamp is not None and timestamp != last_timestamp:
-                        # yield complete sample before starting next one
-                        complete_sample = sample
-                        sample = {
-                            "scene_id": scene_id,
-                            **map_fields,
-                        }
-                        if complete_sample.keys() <= {"/clock", *metadata_fields}:
-                            LOGGER.warn(f"Sample {i} in scene '{scene_id}' incomplete, skipping")
-                        else:
-                            i += 1
-                            yield i, complete_sample
+                    read_message_count += 1
 
                     msg_type = message_class(info.topic_types[topic])
                     if msg_type is None:
                         LOGGER.warn(f"Topic '{topic}' of rosbag '{bag_path}' has unsupported type '{info.topic_types[topic]}'")
                         continue
 
-                    # store sample data for current timestamp; a sample may hold several messages of
-                    # a topic, e.g. of a rosbag converted from a recording of a fast sensor
-                    add_sample_message(sample, topic, deserialize_message(data, msg_type))
-                    last_timestamp = timestamp
+                    for sample in builder.add(topic, deserialize_message(data, msg_type), timestamp):
+                        i += 1
+                        yield i, {**scene_metadata, **sample}
                 # the MCAP storage plugin ends reading at corrupted data without raising an error
                 if read_message_count < message_count:
                     corruption = (
@@ -309,14 +302,19 @@ class RosbagReplayAdapter:
                         raise IncompleteReplayError(corruption)
                     LOGGER.warn(f"{corruption}; skipped its remaining samples")
                     ended_early_count += 1
-                elif last_timestamp is not None:
-                    # the last sample is not followed by a sample that would yield it, so it is
-                    # yielded once all messages of the rosbag have been read
-                    if sample.keys() <= {"/clock", *metadata_fields}:
-                        LOGGER.warn(f"Sample {i} in scene '{scene_id}' incomplete, skipping")
-                    else:
+                else:
+                    # the last sample is not followed by a message that would complete it, so it is
+                    # completed once all messages of the rosbag have been read
+                    for sample in builder.finish():
                         i += 1
-                        yield i, sample
+                        yield i, {**scene_metadata, **sample}
+                    if i == previous_sample_index:
+                        no_sample = (
+                            f"No sample of scene '{scene_id}' is replayed, as it {self.sampling.describe_missing_trigger()}"
+                        )
+                        if self.require_complete_replay:
+                            raise IncompleteReplayError(no_sample)
+                        LOGGER.warn(no_sample)
             except IncompleteReplayError:
                 raise
             except Exception as error:
@@ -360,8 +358,19 @@ def rosbag_info_from_metadata(metadata: rosbag2_py.BagMetadata) -> RosbagInfo:
         message_count=metadata.message_count,
         topic_types={topic.topic_metadata.name: topic.topic_metadata.type for topic in metadata.topics_with_message_count},
         topic_message_counts={topic.topic_metadata.name: topic.message_count for topic in metadata.topics_with_message_count},
+        latched_topics={
+            topic.topic_metadata.name for topic in metadata.topics_with_message_count if is_latched(topic.topic_metadata)
+        },
         custom_data=dict(metadata.custom_data),
         relative_file_paths=list(metadata.relative_file_paths),
+    )
+
+
+def is_latched(topic_metadata: rosbag2_py.TopicMetadata) -> bool:
+    """Returns whether a stored topic was published by a latched publisher, i.e. one offering 'transient local' durability."""
+    return any(
+        rosbag2_py.convert_rclcpp_qos_to_rclpy_qos(qos).durability == DurabilityPolicy.TRANSIENT_LOCAL
+        for qos in topic_metadata.offered_qos_profiles
     )
 
 
@@ -675,7 +684,7 @@ _UNSET_PARAMETER = "<unset>"
 def generation_parameter_warnings(existing_bags: list[str], generation_parameters: dict[str, Any]) -> list[str]:
     """Returns warnings about local rosbags that were generated with other parameters than the given ones.
 
-    Replaying stored rosbags after changing the parameters, e.g. another topic filter or image scale, replays samples
+    Replaying stored rosbags after changing the parameters, e.g. another topic filter or image scale, replays messages
     generated with the old ones, and continuing the rosbag generation makes the new rosbags differ from the stored ones,
     while all of them are replayed alike.
 
@@ -856,6 +865,7 @@ def create_rosbag_writer(
     storage_config_uri: str,
     scene_id: str,
     generation_parameters: Optional[dict[str, Any]] = None,
+    latched_topics: Collection[str] = (),
 ) -> rosbag2_py.SequentialWriter:
     """Creates, opens, and configures a SequentialWriter for the given bag URI and topics.
 
@@ -866,6 +876,7 @@ def create_rosbag_writer(
         scene_id: ID of the scene the rosbag is generated from, stored in the rosbag's metadata.
         generation_parameters: Parameters the samples are generated with, stored in the rosbag's
             metadata, see :func:`read_generation_parameters`.
+        latched_topics: Topics recorded from latched publishers, which are stored as such, like '/tf_static'.
     """
     custom_data = {SCENE_ID_METADATA_KEY: scene_id}
     if generation_parameters is not None:
@@ -886,7 +897,7 @@ def create_rosbag_writer(
     )
     for topic_id, (topic, msg_type) in enumerate(rosbag_topics.items()):
         offered_qos = []
-        if "/tf_static" in topic:
+        if "/tf_static" in topic or topic in latched_topics:
             offered_qos = [rosbag2_storage.QoS(100).reliable().transient_local()]
         writer.create_topic(
             rosbag2_py.TopicMetadata(

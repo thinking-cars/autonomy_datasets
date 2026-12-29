@@ -27,7 +27,7 @@ import itertools
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
 
 import yaml
 from autonomy_datasets.datasets.utils import DatasetLogger
@@ -335,6 +335,8 @@ class RosbagInfo:
     topic_types: Dict[str, str]
     #: Number of messages of each topic of the rosbag
     topic_message_counts: Dict[str, int]
+    #: Topics published by latched publishers, i.e. ones offering 'transient local' durability
+    latched_topics: Set[str] = field(default_factory=set)
     #: Custom data stored with the rosbag, e.g. the ID of its scene
     custom_data: Dict[str, str] = field(default_factory=dict)
     #: Paths of the storage files of the rosbag relative to its directory
@@ -362,6 +364,12 @@ def read_s3_rosbag_info(storage: S3Storage, bag_uri: str, mcap_magic: bytes) -> 
             message_count=int(info.get("message_count", 0)),
             topic_types={topic["topic_metadata"]["name"]: topic["topic_metadata"]["type"] for topic in topics},
             topic_message_counts={topic["topic_metadata"]["name"]: int(topic["message_count"]) for topic in topics},
+            latched_topics={
+                topic["topic_metadata"]["name"]
+                for topic in topics
+                for qos in topic["topic_metadata"].get("offered_qos_profiles") or []
+                if isinstance(qos, dict) and qos.get("durability") == "transient_local"
+            },
             custom_data={str(key): str(value) for key, value in (info.get("custom_data") or {}).items()},
             relative_file_paths=list(info.get("relative_file_paths") or []),
         )

@@ -6,7 +6,7 @@ import os
 import shutil
 import threading
 import time
-from typing import Any, Callable, cast, Optional, Union
+from typing import Any, Callable, cast, Iterable, Iterator, Optional, Union
 
 import rclpy
 import rclpy.exceptions
@@ -25,7 +25,7 @@ from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 from .datasets.compression import decompression
 from .datasets.custom_rosbags.custom_rosbags import CustomRosbagsAdapter
-from .datasets.dataset import DatasetAdapter, sample_messages
+from .datasets.dataset import DatasetAdapter, sample_messages, sample_timestamp_ns
 from .datasets.driving.driving import (
     DrivIngAdapter,
 )
@@ -50,10 +50,11 @@ from .datasets.rosbag.rosbag import (
     write_rosbag_map,
 )
 from .datasets.rosbag.s3 import join_s3_uri, S3Storage, split_s3_uri
+from .datasets.rosbag.sampling import build_samples, Sampling, TRIGGER_DATASET, TRIGGER_PERIOD
 from .datasets.topic_filter import TopicFilter
 from .datasets.truckscenes.truckscenes import TruckScenesAdapter
 from .datasets.tum_traffic.tum_traffic import TumTrafficAdapter
-from .datasets.utils import DatasetLogger, message_class
+from .datasets.utils import clock_to_timestamp_nanos, DatasetLogger, message_class
 from .datasets.waymo_open_dataset.waymo_open_dataset import WaymoOpenDatasetAdapter
 from .datasets.zenseact_open_dataset.zenseact_open_dataset import ZenseactOpenDatasetAdapter
 from .playback_control import format_sample_ids, PlaybackController
@@ -80,8 +81,9 @@ DATASET_ADAPTERS = {
     "custom_rosbags": CustomRosbagsAdapter,
 }
 
-# Parameters that do not change the generated samples, which are therefore not stored with the
-# generation parameters in the rosbags' metadata.
+# Parameters that do not change the messages stored in the rosbags, which are therefore not stored with
+# the generation parameters in the rosbags' metadata. The samples are only built from the stored messages
+# when these are published, so that the parameters of the sampling are among them.
 PARAMETERS_NOT_CHANGING_SAMPLES = frozenset(
     {
         "datasets_path",
@@ -89,6 +91,12 @@ PARAMETERS_NOT_CHANGING_SAMPLES = frozenset(
         "s3_endpoint_url",
         "start_paused",
         "target_frame_rate",
+        "sample_trigger",
+        "sample_period_seconds",
+        "sample_reference_topic",
+        "sample_topic_policies",
+        "sample_max_gap_seconds",
+        "sample_time_basis",
         "publish_samples",
         "write_rosbag",
         "overwrite_rosbag",
@@ -160,7 +168,7 @@ class AutonomyDatasets(Node):
 
         # Common parameters
         self.auto_reconfigurable_params: list[str] = []
-        # values of the parameters the samples are generated with
+        # values of the parameters the rosbags are generated with
         self.generation_parameters: dict[str, Any] = {}
         datasets_path = self.declare_and_load_parameter(
             name="datasets_path",
@@ -353,6 +361,7 @@ class AutonomyDatasets(Node):
         if self.loop and self.continue_from_latest:
             self.get_logger().error("loop mode is not supported with continue:=true")
             rclpy.shutdown()
+        self.sampling = self.declare_and_load_sampling()
 
         # Overwritten by datasets that expose the 'publish_lanelet2_map' parameter.
         self.publish_lanelet2_map = False
@@ -591,51 +600,6 @@ class AutonomyDatasets(Node):
                 default="https://overpass-api.de/api/interpreter",
             )
         elif self.dataset == "custom_rosbags":
-            self.custom_rosbags_time_basis = self.declare_and_load_parameter(
-                name="custom_rosbags_time_basis",
-                param_type=rclpy.Parameter.Type.STRING,
-                description="time basis of the sample boundaries and message ages; only 'received', the receive "
-                "timestamps of the messages, is implemented, as header time requires reordering",
-                default="received",
-                read_only=True,
-                add_to_auto_reconfigurable_params=False,
-            )
-            self.custom_rosbags_sample_trigger = self.declare_and_load_parameter(
-                name="custom_rosbags_sample_trigger",
-                param_type=rclpy.Parameter.Type.STRING,
-                description="'period' for samples at fixed boundaries, 'reference_topic' for one sample per received "
-                "message of custom_rosbags_reference_topic",
-                default="period",
-                read_only=True,
-                add_to_auto_reconfigurable_params=False,
-            )
-            self.custom_rosbags_reference_topic = self.declare_and_load_parameter(
-                name="custom_rosbags_reference_topic",
-                param_type=rclpy.Parameter.Type.STRING,
-                description="published name, after remapping, of the topic whose messages trigger the samples; "
-                "required by the sample trigger 'reference_topic'",
-                default="",
-                read_only=True,
-                add_to_auto_reconfigurable_params=False,
-            )
-            self.custom_rosbags_topic_policies = self.declare_and_load_parameter(
-                name="custom_rosbags_topic_policies",
-                param_type=rclpy.Parameter.Type.STRING,
-                description="YAML mapping of 'default' and per-topic rules selecting the messages of a sample, with "
-                "'mode' ('all', 'latest' or 'last_n'), positive 'n' and optional nonnegative 'max_age' in seconds",
-                default="",
-                read_only=True,
-                add_to_auto_reconfigurable_params=False,
-            )
-            self.custom_rosbags_sample_period_seconds = self.declare_and_load_parameter(
-                name="custom_rosbags_sample_period_seconds",
-                param_type=rclpy.Parameter.Type.DOUBLE,
-                description="period of the samples of the custom rosbags in seconds; the messages received within "
-                "a period are published as one sample, timestamped at the end of the period",
-                default=0.1,
-                from_value=0.001,
-                to_value=60.0,
-            )
             self.custom_rosbags_rosbag_duration_seconds = self.declare_and_load_parameter(
                 name="custom_rosbags_rosbag_duration_seconds",
                 param_type=rclpy.Parameter.Type.DOUBLE,
@@ -648,8 +612,8 @@ class AutonomyDatasets(Node):
             self.custom_rosbags_use_recorded_clock = self.declare_and_load_parameter(
                 name="custom_rosbags_use_recorded_clock",
                 param_type=rclpy.Parameter.Type.BOOL,
-                description="whether to time the samples of a custom rosbag recording the '/clock' topic, e.g. "
-                "in simulation, by the recorded clock instead of by the receive timestamps of the messages",
+                description="whether to time the messages of a custom rosbag recording the '/clock' topic, e.g. "
+                "in simulation, by the recorded clock instead of by their receive timestamps",
                 default=True,
             )
             self.custom_rosbags_topic_remappings = self.declare_and_load_parameter(
@@ -744,6 +708,92 @@ class AutonomyDatasets(Node):
             self.generation_parameters[name] = param
 
         return param
+
+    def declare_and_load_sampling(self) -> Sampling:
+        """Declares and loads the parameters of the samples that are built from the messages of the dataset.
+
+        Returns:
+            Sampling: configuration of the samples
+        """
+        trigger = self.declare_and_load_parameter(
+            name="sample_trigger",
+            param_type=rclpy.Parameter.Type.STRING,
+            description="what triggers a sample: 'dataset' for the samples the dataset provides, 'period' for samples at "
+            "a fixed period, or 'reference_topic' for a sample per message of a topic; if empty, 'dataset', or 'period' "
+            "for 'custom_rosbags', which provides no samples",
+            default="",
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+            additional_constraints="dataset, period, reference_topic",
+        )
+        period_seconds = self.declare_and_load_parameter(
+            name="sample_period_seconds",
+            param_type=rclpy.Parameter.Type.DOUBLE,
+            description="period in seconds of the samples of the trigger 'period', each of which is timestamped at the "
+            "end of its period",
+            default=0.1,
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+            from_value=0.001,
+            to_value=60.0,
+        )
+        reference_topic = self.declare_and_load_parameter(
+            name="sample_reference_topic",
+            param_type=rclpy.Parameter.Type.STRING,
+            description="published topic each message of which triggers a sample with the trigger 'reference_topic', e.g. "
+            "'lidar_01/point_cloud'",
+            default="",
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+        )
+        topic_policies = self.declare_and_load_parameter(
+            name="sample_topic_policies",
+            param_type=rclpy.Parameter.Type.STRING,
+            description="YAML mapping of published topics, and of 'default' for all others, to the policy selecting the "
+            "messages of a sample: 'mode' ('all' since the previous sample, 'latest' or 'last_n'), 'n' of 'last_n' and "
+            "optional 'max_age' in seconds; all messages since the previous sample if empty",
+            default="",
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+        )
+        max_gap_seconds = self.declare_and_load_parameter(
+            name="sample_max_gap_seconds",
+            param_type=rclpy.Parameter.Type.DOUBLE,
+            description="longest time in seconds without any message in which the trigger 'period' takes samples of the "
+            "messages retained by 'latest' or 'last_n'; no samples are taken in longer gaps, e.g. of a paused recording",
+            default=10.0,
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+            from_value=0.0,
+            to_value=3600.0,
+        )
+        time_basis = self.declare_and_load_parameter(
+            name="sample_time_basis",
+            param_type=rclpy.Parameter.Type.STRING,
+            description="time basis of the samples and message ages; only 'received', the times the messages are stored "
+            "at, is implemented, as header time requires reordering",
+            default="received",
+            add_to_auto_reconfigurable_params=False,
+            read_only=True,
+        )
+        provides_samples = DATASET_ADAPTERS[self.dataset].PROVIDES_SAMPLES
+        if trigger == TRIGGER_DATASET and not provides_samples:
+            self.get_logger().fatal(
+                f"sample_trigger:={TRIGGER_DATASET} is not supported for dataset '{self.dataset}', which provides no samples"
+            )
+            raise SystemExit(1)
+        try:
+            return Sampling(
+                trigger=trigger or (TRIGGER_DATASET if provides_samples else TRIGGER_PERIOD),
+                period_seconds=period_seconds,
+                reference_topic=reference_topic,
+                topic_policies=topic_policies,
+                max_gap_seconds=max_gap_seconds,
+                time_basis=time_basis,
+            )
+        except ValueError as error:
+            self.get_logger().fatal(f"Invalid sampling parameters: {error}")
+            raise SystemExit(1)
 
     def declare_map_parameters(self):
         """Declares the parameters through which map clients read the current scene's Lanelet2 map.
@@ -871,6 +921,8 @@ class AutonomyDatasets(Node):
         # rosbag writer will be initalized in publish_data()
         self.rosbag_writer = None
         self.rosbag_topics = {}
+        # topics recorded from latched publishers, which are stored as such in the rosbags
+        self.latched_topics: set[str] = set()
         # rosbag being written, which is moved from its partial location to its final location once complete
         self.partial_rosbag_uri: Optional[str] = None
         # directory of the rosbags this process is writing, set while a pass writes rosbags
@@ -946,8 +998,47 @@ class AutonomyDatasets(Node):
             ),
             scene_id=scene_id,
             generation_parameters=self.generation_parameters,
+            latched_topics=self.latched_topics,
         )
         return self.partial_rosbag_uri
+
+    def _record_samples(
+        self, recorded_samples: Iterable[tuple[int, dict[str, Any]]], stored_scene_count: int
+    ) -> Iterator[tuple[int, dict[str, Any]]]:
+        """Write the data a dataset adapter generates to a rosbag per scene while passing it on.
+
+        All messages are stored at the times the dataset provides them at, regardless of the samples
+        that are built from them.
+
+        Args:
+            recorded_samples (Iterable[tuple[int, dict[str, Any]]]): data generated by the dataset adapter
+            stored_scene_count (int): index of the latest scene that is already stored
+
+        Yields:
+            tuple[int, dict[str, Any]]: the data generated by the dataset adapter
+        """
+        scene_index = stored_scene_count
+        scene_id = None
+        for index, sample in recorded_samples:
+            if sample["scene_id"] != scene_id:
+                scene_id = sample["scene_id"]
+                scene_index += 1
+                bag_uri = self.initialize_rosbag(scene_index, scene_id)
+                # store the map next to the rosbag so that replaying it restores the map parameters
+                # without re-generating them from the original dataset
+                if self.publish_lanelet2_map and sample.get("map_contents"):
+                    write_rosbag_map(
+                        bag_uri, sample["map_contents"], sample.get("map_origin_lat", 0.0), sample.get("map_origin_lon", 0.0)
+                    )
+                    self.get_logger().info(f"Stored map of scene alongside rosbag '{self.rosbag_uri}'")
+            assert self.rosbag_writer is not None
+            timestamp_ns = sample_timestamp_ns(sample)
+            for topic in self.data_publishers:
+                for msg in sample_messages(sample, topic):
+                    self.rosbag_writer.write(topic, cast(Any, serialize_message(msg)), timestamp_ns)
+            yield index, sample
+        # the last scene is complete once all data of the dataset has been written
+        self._close_rosbag_writer(complete=True)
 
     def _update_map(self, map_contents: str, origin_lat: float, origin_lon: float):
         """Update the map parameters read by lanelet2_map_interface.
@@ -1267,14 +1358,9 @@ class AutonomyDatasets(Node):
                 topic_filter=self.topic_filter,
                 dataset_root_dir=self.dataset_path,
                 split=self.dataset_split,
-                sample_period_seconds=self.custom_rosbags_sample_period_seconds,
                 rosbag_duration_seconds=self.custom_rosbags_rosbag_duration_seconds,
                 use_recorded_clock=self.custom_rosbags_use_recorded_clock,
                 topic_remappings=self.custom_rosbags_topic_remappings,
-                time_basis=self.custom_rosbags_time_basis,
-                sample_trigger=self.custom_rosbags_sample_trigger,
-                reference_topic=self.custom_rosbags_reference_topic,
-                topic_policy_config=self.custom_rosbags_topic_policies,
                 stored_scene_ids=stored_scene_ids,
             )
         else:
@@ -1387,8 +1473,16 @@ class AutonomyDatasets(Node):
                     # the selected scenes are replayed completely or not at all, rather than skipping
                     # the rosbags or samples that cannot be replayed, see the check of 'replay_scenes'
                     require_complete_replay=bool(self.replay_scenes),
+                    sampling=self.sampling,
                 )
             assert dataset_handler is not None
+            try:
+                unmatched_topics = self.sampling.check_topics(self.data_publishers)
+            except ValueError as error:
+                self.get_logger().fatal(f"Invalid sampling parameters: {error}")
+                raise SystemExit(1)
+            for topic in unmatched_topics:
+                self.get_logger().warn(f"The policy of topic '{topic}' in 'sample_topic_policies' matches no published topic")
             write_rosbag_this_pass = self.write_rosbag and not replaying_existing_bags
             # the rosbags are written to a directory of this process, so that the processes sharing the
             # dataset directory keep each other's rosbags in progress; the rosbags left behind incomplete
@@ -1400,6 +1494,13 @@ class AutonomyDatasets(Node):
                 self.partial_rosbags_dir.remove_abandoned()
 
             sample_generator = dataset_handler.generate_samples()
+            if isinstance(dataset_handler, DatasetAdapter):
+                # the messages are stored as the dataset provides them, while the samples are built from them as they are
+                # when replaying the rosbags, so that this pass publishes the same samples as the ones replaying them
+                self.latched_topics = dataset_handler.latched_topics
+                if write_rosbag_this_pass:
+                    sample_generator = self._record_samples(sample_generator, resume_from_scene_index)
+                sample_generator = build_samples(sample_generator, self.data_publishers, self.sampling, self.latched_topics)
 
             # create ros publishers for all topic keys in self.data_publishers
             for topic, publisher in self.data_publishers.items():
@@ -1478,11 +1579,11 @@ class AutonomyDatasets(Node):
                 for sample_idx, sample in sample_generator:
                     sample_id += 1
                     # blocks while playback waits for a request; samples that are not requested
-                    # are not published, but are still written to the rosbag
+                    # are not published, but their messages are still written to the rosbag
                     publish_sample = self.playback.await_sample(sample_id)
                     frame_start = time.monotonic()
 
-                    current_clock_ns = sample["/clock"].clock.sec * 1_000_000_000 + sample["/clock"].clock.nanosec
+                    current_clock_ns = clock_to_timestamp_nanos(sample["/clock"])
 
                     action = "Publishing" if publish_sample else "Skipping"
                     self.get_logger().debug(f"{action} sample {sample_id} (sample {sample_idx} of the dataset)")
@@ -1492,42 +1593,22 @@ class AutonomyDatasets(Node):
                         # completes the report of the previous scene before the next one is logged
                         scene_progress.finish_scene()
                         self.get_logger().info(f"Processing scene {resume_from_scene_index + scene_count}: {sample['scene_id']}")
-                        bag_uri = None
-                        if write_rosbag_this_pass:
-                            stored_scene_index = resume_from_scene_index + scene_count
-                            bag_uri = self.initialize_rosbag(stored_scene_index, sample["scene_id"])
                         if self.publish_lanelet2_map and "map_contents" in sample:
-                            map_contents = sample.get("map_contents", "")
-                            map_origin_lat = sample.get("map_origin_lat", 0.0)
-                            map_origin_lon = sample.get("map_origin_lon", 0.0)
-                            self._update_map(map_contents, map_origin_lat, map_origin_lon)
-                            # store the map next to the rosbag so that replaying it restores the
-                            # map parameters without re-generating them from the original dataset
-                            if bag_uri is not None and map_contents:
-                                write_rosbag_map(bag_uri, map_contents, map_origin_lat, map_origin_lon)
-                                self.get_logger().info(f"Stored map of scene alongside rosbag '{self.rosbag_uri}'")
+                            self._update_map(
+                                sample["map_contents"], sample.get("map_origin_lat", 0.0), sample.get("map_origin_lon", 0.0)
+                            )
 
-                    # publish sample data; a sample may hold several messages of a topic, which are
-                    # published and written in their order
-                    sample_info = SampleInfo(sample_id=sample_id, scene_id=sample["scene_id"])
-                    sample_info.header.stamp = sample["/clock"].clock
-                    for topic in self.data_publishers:
-                        for index, msg in enumerate(sample_messages(sample, topic)):
-                            if self.publish_samples and publish_sample:
+                    if self.publish_samples and publish_sample:
+                        # lists the messages of the sample after publishing them, so that subscribers can assign the
+                        # messages they receive to the sample by their topic and header
+                        sample_info = SampleInfo(sample_id=sample_id, scene_id=sample["scene_id"])
+                        sample_info.header.stamp = sample["/clock"].clock
+                        # a sample may hold several messages of a topic, which are published in their order
+                        for topic in self.data_publishers:
+                            for index, msg in enumerate(sample_messages(sample, topic)):
                                 for topic_name, published_msg in self._publish(topic, msg, index):
                                     sample_info.topics.append(topic_name)
                                     sample_info.headers.append(getattr(published_msg, "header", Header()))
-                            if write_rosbag_this_pass:
-                                assert self.rosbag_writer is not None
-                                self.rosbag_writer.write(
-                                    topic,
-                                    cast(Any, serialize_message(msg)),
-                                    current_clock_ns,
-                                )
-
-                    # lists the messages of the sample after publishing them, so that subscribers can assign the
-                    # messages they receive to the sample by their topic and header
-                    if self.publish_samples and publish_sample:
                         self.sample_info_publisher.publish(sample_info)
 
                     if self.wait_for_ack and self.publish_samples and publish_sample:
@@ -1558,8 +1639,6 @@ class AutonomyDatasets(Node):
 
                     prev_clock_ns = current_clock_ns
                     last_scene_id = sample["scene_id"]
-                # the last scene is complete once all samples of the dataset have been written
-                self._close_rosbag_writer(complete=True)
             finally:
                 scene_progress.close()
                 # discards the rosbag of a scene interrupted by an exception, e.g. by stopping the node

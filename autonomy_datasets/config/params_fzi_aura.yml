@@ -2,10 +2,10 @@
   ros__parameters:
 
     dataset: fzi_aura
-    dataset_split: val  # train, val, test, all
+    dataset_split: all  # train, val, test, all
     # comma-separated scene IDs to publish; all scenes of the split if empty.
     # The default publishes one annotated scene holding the full sensor suite.
-    fzi_aura_scenes: "2025-06-13-07-09-37|75"
+    fzi_aura_scenes: "2025-06-11-10-02-25|5,2025-06-11-12-27-55|174"
     fzi_aura_samples: keyframes  # keyframes (2 Hz, annotated) or all (10 Hz)
     fzi_aura_lidar_stage: motion_compensated  # motion_compensated or raw
     fzi_aura_publish_semantic_labels: true  # publish semantic lidar labels as point fields

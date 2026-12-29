@@ -7,6 +7,7 @@ openadservice:
     NAME: autonomy_datasets
     # --- other -----
     REQUEST_SAMPLES: ~/request_samples
+    SAMPLE_INFO: 
     LOG_LEVEL: info
     USE_SIM_TIME: true
     DATASET: fzi_aura
@@ -56,4 +57,5 @@ openadservice:
       rviz:=${RVIZ} \
       ${RVIZ_CONFIG:+rviz_config:=${RVIZ_CONFIG}} \
       rviz_start_delay:=${RVIZ_START_DELAY} \
-      request_samples:=${REQUEST_SAMPLES}
+      request_samples:=${REQUEST_SAMPLES} \
+      ${SAMPLE_INFO:+sample_info:=${SAMPLE_INFO}}

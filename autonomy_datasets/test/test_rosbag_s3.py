@@ -32,6 +32,7 @@ from autonomy_datasets.datasets.rosbag.s3 import (
     S3Storage,
     split_s3_uri,
 )
+from autonomy_datasets.datasets.rosbag.sampling import Sampling
 from botocore import exceptions as botocore_exceptions
 from mcap.exceptions import McapError
 from mcap.reader import make_reader
@@ -203,11 +204,13 @@ class RosbagS3TestBase(unittest.TestCase):
         self.storage = S3Storage(client=self.client)
         self.s3_dataset_uri = f"s3://bucket/datasets/{DATASET}"
 
-    def write_rosbag(self, scene_index: int, storage_config: str = STORAGE_CONFIG, with_map: bool = False) -> str:
+    def write_rosbag(
+        self, scene_index: int, storage_config: str = STORAGE_CONFIG, with_map: bool = False, latched_topics: tuple = ()
+    ) -> str:
         """Write a rosbag of NUM_SAMPLES samples and return its path."""
         scene_id = f"scene-{scene_index:04d}"
         bag_path = os.path.join(self.bag_root_dir, f"{DATASET}_{SPLIT}_{scene_index:05d}_{scene_id}")
-        writer = create_rosbag_writer(bag_path, TOPICS, storage_config, scene_id=scene_id)
+        writer = create_rosbag_writer(bag_path, TOPICS, storage_config, scene_id=scene_id, latched_topics=latched_topics)
         for index in range(NUM_SAMPLES):
             for topic, message in sample_messages(index).items():
                 writer.write(topic, serialize_message(message), index * 1_000_000_000)
@@ -260,6 +263,20 @@ class TestRosbagS3Streaming(RosbagS3TestBase):
             self.assertEqual(s3_samples, local_samples)
             self.assertTrue(all(set(sample) - METADATA_FIELDS == topics for sample in s3_samples))
             self.assertEqual(s3_samples[0]["map_contents"], "<osm/>")
+
+    def test_builds_the_samples_of_local_rosbags(self):
+        """Samples of another rate built from a rosbag in S3 equal the ones built from the local rosbag."""
+        bag_path = self.write_rosbag(1, latched_topics=("lidar_01/point_cloud",))
+        self.upload()
+        s3_bags = find_existing_rosbags(self.s3_dataset_uri, DATASET, SPLIT, VERSION, storage=self.storage)
+        # the latched topic is stored with the rosbag, and is not dropped by its age from the first sample
+        policies = "default: {mode: latest, max_age: 0.0}"
+        sampling = Sampling(trigger="period", period_seconds=0.7, topic_policies=policies)
+        s3_samples = self.replay(s3_bags, NON_SENSOR_TOPICS | {"lidar_01/point_cloud"}, sampling=sampling)
+        self.assertEqual(s3_samples, self.replay([bag_path], NON_SENSOR_TOPICS | {"lidar_01/point_cloud"}, sampling=sampling))
+        # the messages at 0 to 4 s are sampled until 4.2 s
+        self.assertEqual(len(s3_samples), 7)
+        self.assertEqual(sum("lidar_01/point_cloud" in sample for sample in s3_samples), NUM_SAMPLES)
 
     def test_downloads_requested_topics_only(self):
         """Without requesting sensor topics, their messages are not downloaded."""

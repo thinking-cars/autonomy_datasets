@@ -62,3 +62,13 @@ def timestamp_micros_to_clock(timestamp_micros: int) -> Clock:
     sec = int(timestamp_micros // 1_000_000)
     nanosec = int((timestamp_micros % 1_000_000) * 1_000)
     return Clock(clock=Time(sec=sec, nanosec=nanosec))
+
+
+def timestamp_nanos_to_clock(timestamp_nanos: int) -> Clock:
+    """Convert nanosecond timestamp to ROS Clock message."""
+    return Clock(clock=Time(sec=timestamp_nanos // 1_000_000_000, nanosec=timestamp_nanos % 1_000_000_000))
+
+
+def clock_to_timestamp_nanos(clock: Clock) -> int:
+    """Convert ROS Clock message to nanosecond timestamp."""
+    return clock.clock.sec * 1_000_000_000 + clock.clock.nanosec

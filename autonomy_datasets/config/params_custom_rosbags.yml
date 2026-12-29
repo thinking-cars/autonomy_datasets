@@ -1,16 +1,26 @@
-
 /**/*:
   ros__parameters:
 
     dataset: custom_rosbags
     # all, or the subdirectory of the dataset directory holding the rosbags to convert, e.g. a test drive
     dataset_split: real-dataset
-    custom_rosbags_sample_period_seconds: 0.1  # messages received within a period are published as one sample
     custom_rosbags_rosbag_duration_seconds: 20.0  # 0.0 converts each rosbag into a single scene
-    custom_rosbags_use_recorded_clock: true  # time the samples by a recorded '/clock' topic, e.g. in simulation
+    custom_rosbags_use_recorded_clock: true  # time the messages by a recorded '/clock' topic, e.g. in simulation
     # topics to publish recorded topics on, e.g. on the topics of the datasets' naming scheme:
     # ["/localization/ego_state_estimation/ego_data:=ego_data", "/perception/object_list:=object_list/detected"]
     custom_rosbags_topic_remappings: []
+
+    # samples built from the messages, which are stored at the rates they were recorded at; changing them does not
+    # require generating the rosbags again
+    sample_trigger: period  # period, or reference_topic for a sample per message of sample_reference_topic
+    sample_period_seconds: 0.1
+    sample_reference_topic: ""  # published name, i.e. after remapping
+    # messages of each topic a sample holds: all since the previous sample, the latest, or the last n, e.g.
+    #   default: {mode: all}
+    #   /ego_data: {mode: latest, max_age: 0.1}
+    #   /imu/data: {mode: last_n, n: 5, max_age: 0.5}
+    sample_topic_policies: |
+      default: {mode: all}
 
     # topics to publish, as patterns of the topic names (after remapping); '*' matches any characters including '/',
     # and a pattern also matches the topics below the namespace it names, e.g. 'drivers/*' or 'localization'

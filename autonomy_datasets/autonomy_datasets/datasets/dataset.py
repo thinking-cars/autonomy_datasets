@@ -2,9 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from autonomy_datasets.datasets.meta_info import meta_info_topic
+from autonomy_datasets.datasets.utils import clock_to_timestamp_nanos
+
+#: Fields of a sample that hold metadata of its scene instead of messages of a topic
+SCENE_METADATA_FIELDS = ("scene_id", "map_contents", "map_origin_lat", "map_origin_lon")
+
+#: Field holding the time in nanoseconds of data recorded between the samples of a dataset
+TIMESTAMP_FIELD = "timestamp_ns"
 
 
 def add_sample_message(sample: Dict[str, Any], topic: str, message: Any) -> None:
@@ -30,6 +37,19 @@ def sample_messages(sample: Dict[str, Any], topic: str) -> List[Any]:
     return messages if isinstance(messages, list) else [messages]
 
 
+def sample_metadata(sample: Dict[str, Any]) -> Dict[str, Any]:
+    """Returns the fields of a sample that hold metadata of its scene, e.g. the scene ID."""
+    return {field: sample[field] for field in SCENE_METADATA_FIELDS if field in sample}
+
+
+def sample_timestamp_ns(sample: Dict[str, Any]) -> int:
+    """Returns the time in nanoseconds of the messages held by a sample, or by data recorded between samples.
+
+    This is the time the messages are stored at in a rosbag, see :meth:`DatasetAdapter.generate_samples`.
+    """
+    return clock_to_timestamp_nanos(sample["/clock"]) if "/clock" in sample else sample[TIMESTAMP_FIELD]
+
+
 class DatasetAdapter(ABC):
     """Abstract base class for dataset adapters that convert datasets to ROS 2 messages.
 
@@ -44,6 +64,10 @@ class DatasetAdapter(ABC):
 
     #: Mapping of version strings to their release notes.
     RELEASE_NOTES: Dict[str, str] = {}
+
+    #: Whether the dataset provides samples, i.e. sets of messages belonging together, instead of
+    #: only messages recorded independently of each other, see :meth:`generate_samples`.
+    PROVIDES_SAMPLES: bool = True
 
     def __init__(
         self,
@@ -69,6 +93,9 @@ class DatasetAdapter(ABC):
         # message type of each registered topic whose type is declared by the adapter, e.g.
         # 'sensor_msgs/msg/Imu'; the type of the other topics is derived from their names
         self.topic_types: Dict[str, str] = {}
+        # registered topics that were recorded from latched publishers, i.e. ones offering 'transient
+        # local' durability, whose messages are valid until they are replaced
+        self.latched_topics: Set[str] = set()
 
     def register_topic(self, topic: str, message_type: Optional[str] = None) -> bool:
         """Registers a topic the adapter provides for publishing, unless the topic filter rejects it.
@@ -133,6 +160,15 @@ class DatasetAdapter(ABC):
         published nor written to the rosbag for that sample. A topic maps to a message, or to a
         list of messages if the sample holds several messages of the topic, see
         :func:`add_sample_message`.
+
+        The messages of a sample are written to the rosbag at the time of its ``/clock`` message,
+        which marks a sample of the dataset. A dataset providing a topic at a higher rate than its
+        samples, e.g. the ego data between two lidar scans, yields the messages recorded between two
+        samples at their own times: a dict without ``/clock``, but with the time of its messages as
+        ``timestamp_ns``, see :func:`sample_timestamp_ns`. They are part of the next sample by default,
+        while replaying the rosbags can build other samples from the same messages, see
+        :mod:`~autonomy_datasets.datasets.rosbag.sampling`. Samples and the data between them are
+        yielded in the order of their times.
 
         Yields:
             Tuples of (sample_index, sample_dict) where sample_dict maps

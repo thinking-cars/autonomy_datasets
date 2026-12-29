@@ -5,6 +5,10 @@
     dataset_split: all  # all, train, val, test
     nvidia_filter_countries: Germany  # United States,Germany,France,Italy,Sweden,Spain,Portugal,Greece,Austria,Finland,Croatia,Netherlands,Denmark,Slovenia,Estonia,Slovakia,Belgium,Czechia,Lithuania,Poland,Romania,Luxembourg,Latvia,Hungary,Bulgaria
 
+    # dataset for the samples of the dataset, period for one every sample_period_seconds, or reference_topic for one per
+    # message of sample_reference_topic; changing it does not require generating the rosbags again
+    sample_trigger: dataset
+
     # topics to publish, as patterns of topic names; '*' matches any characters including '/', and a
     # pattern also matches the topics below the namespace it names, e.g. 'camera_*' or 'object_list/lidar_01'
     include_topics: ["*"]

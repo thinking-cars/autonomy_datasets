@@ -11,6 +11,7 @@ matches what was recorded. Two further runs (``replay_scenes``) replay the rosba
 scene only, and fail rather than replay a subset of the selected scenes if one has no rosbag.
 """
 
+import collections
 import os
 import re
 import shutil
@@ -23,7 +24,7 @@ import yaml
 from ament_index_python import get_package_share_directory
 from autonomy_datasets.autonomy_datasets import DATASET_ADAPTERS
 from autonomy_datasets.datasets.rosbag.rosbag import find_existing_rosbags, get_rosbag_root_dir
-from autonomy_datasets_msgs.msg import ObjectListMetaInfo
+from autonomy_datasets_msgs.msg import ObjectListMetaInfo, SampleInfo
 from autonomy_datasets_msgs.srv import RequestSamples
 from custom_rosbag_recordings import (
     compress_image,
@@ -37,7 +38,7 @@ from custom_rosbag_recordings import (
     TOPICS,
     write_recording,
 )
-from dataset_test_base import DatasetNodeTestBase
+from dataset_test_base import DatasetNodeTestBase, SAMPLE_INFO_TOPIC
 from mcap.reader import make_reader
 from perception_msgs.msg import EgoData, ObjectList
 from point_cloud_interfaces.msg import CompressedPointCloud2
@@ -53,6 +54,15 @@ RECORD_TIMEOUT_S = 300.0
 
 # Timeout for a log line of a node that is still running to reach its captured log file.
 LOG_FLUSH_TIMEOUT_S = 30.0
+
+# QoS of the subscriptions to replayed topics, deep enough to hold all replayed messages, so that none is dropped
+# while the test node does not spin.
+REPLAY_QOS = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.VOLATILE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10_000,
+)
 
 # Color escape sequences the ROS console logger wraps its output in.
 ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
@@ -84,16 +94,22 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         """
         return stored_counts.get(topic, 0)
 
+    def _expected_listed_counts(self, stored_counts):
+        """Return the number of messages of each topic the sample infos of all replayed samples list, by default every stored one.
+
+        Args:
+            stored_counts: Number of the messages of each topic stored in the recorded rosbags.
+        """
+        # the sample infos list the topics by their resolved names, also those stored relative
+        return {"/" + topic.lstrip("/"): count for topic, count in stored_counts.items()}
+
+    def _expected_first_clock(self, bag_path):
+        """Return (sec, nanosec) of the first sample replayed from a rosbag, by default of its first ``/clock`` message."""
+        return self._first_clock_in_bag(bag_path)
+
     def _count_messages(self, topics):
         """Subscribe to topics, returning the number of messages received on each, which grows as they are received."""
         counts = dict.fromkeys(topics, 0)
-        # deep enough to hold all replayed messages, so that none is dropped while the test node does not spin
-        qos = QoSProfile(
-            reliability=ReliabilityPolicy.RELIABLE,
-            durability=DurabilityPolicy.VOLATILE,
-            history=HistoryPolicy.KEEP_LAST,
-            depth=10_000,
-        )
 
         def count(topic):
             def callback(_):
@@ -102,9 +118,16 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             return callback
 
         for topic, message_type in topics.items():
-            subscription = self.node.create_subscription(message_type, topic, count(topic), qos)
+            subscription = self.node.create_subscription(message_type, topic, count(topic), REPLAY_QOS)
             self.addCleanup(self.node.destroy_subscription, subscription)
         return counts
+
+    def _collect_sample_infos(self, topic=SAMPLE_INFO_TOPIC):
+        """Subscribe to the sample info, returning the received sample infos, which grow as they are received."""
+        sample_infos = []
+        subscription = self.node.create_subscription(SampleInfo, topic, sample_infos.append, REPLAY_QOS)
+        self.addCleanup(self.node.destroy_subscription, subscription)
+        return sample_infos
 
     def _assert_replayed(self, bag_path, first_messages):
         """Assert properties of a recorded rosbag and of the first messages replayed from it specific to the dataset."""
@@ -274,7 +297,7 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
 
         bags = self._find_bags()
         self.assertTrue(bags, msg=f"First run recorded no rosbag in '{bags_dir}'")
-        recorded_first_clock = self._first_clock_in_bag(bags[0])
+        recorded_first_clock = self._expected_first_clock(bags[0])
         self.assertIsNotNone(recorded_first_clock, msg="Recorded rosbag contains no /clock messages")
 
         # The scene's map is stored next to the rosbag, as it is no topic but a set of parameters.
@@ -293,6 +316,7 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         # --- Run 2: replay the recorded rosbag instead of regenerating from raw data. ---
         # subscribed before the replay starts, so that every replayed message is counted
         replayed_counts = self._count_messages(self.ROUNDTRIP_COUNTED_TOPICS)
+        sample_infos = self._collect_sample_infos()
         replay_log = self._temp_log()
         replay_proc = self._launch(
             log_path=replay_log,
@@ -347,6 +371,17 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             # the replayed messages have been received, but their callbacks may not have been called yet
             self._spin_until(lambda: replayed_counts == expected_counts, LOG_FLUSH_TIMEOUT_S)
             self.assertEqual(replayed_counts, expected_counts, msg="Replay did not publish every stored message")
+            # one sample info per replayed sample, listing the topic and header of each of its messages
+            listed_counts = self._expected_listed_counts(stored_counts)
+            num_samples = listed_counts["/clock"]
+            self._spin_until(lambda: len(sample_infos) == num_samples, LOG_FLUSH_TIMEOUT_S)
+            self.assertEqual([info.sample_id for info in sample_infos], list(range(num_samples)))
+            self.assertTrue(all(len(info.headers) == len(info.topics) for info in sample_infos))
+            self.assertEqual(
+                collections.Counter(topic for info in sample_infos for topic in info.topics),
+                collections.Counter(listed_counts),
+                msg="Sample infos do not list the messages of the replayed samples",
+            )
         self._terminate_launch(replay_proc)
 
         # --- Run 3: replay the recorded rosbags without the raw data of the dataset. ---
@@ -516,7 +551,8 @@ CUSTOM_ROSBAGS_ROUNDTRIP_CONFIG = """\
   ros__parameters:
     dataset: custom_rosbags
     dataset_split: test_drive
-    custom_rosbags_sample_period_seconds: 0.1
+    sample_trigger: period
+    sample_period_seconds: 0.1
     custom_rosbags_rosbag_duration_seconds: 1.0
     custom_rosbags_topic_remappings: ["/localization/ego_data:=ego_data"]
 """
@@ -594,6 +630,85 @@ class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
         if topic == LIDAR_TOPIC:
             return stored_counts[f"{LIDAR_TOPIC}/cloudini"]
         return super()._expected_message_count(topic, stored_counts)
+
+    def _expected_listed_counts(self, stored_counts):
+        """Samples are built at 10 Hz from the stored messages, and also list the messages published decompressed."""
+        num_samples = DURATION_NS // 100_000_000 + 1
+        return {
+            **super()._expected_listed_counts(stored_counts),
+            "/clock": num_samples,
+            # every sample holds the static transforms, which are received after the first one
+            "/tf_static": num_samples - 1,
+            CAMERA_TOPIC: self._expected_message_count(CAMERA_TOPIC, stored_counts),
+            LIDAR_TOPIC: self._expected_message_count(LIDAR_TOPIC, stored_counts),
+        }
+
+    def _expected_first_clock(self, bag_path):
+        """The rosbags store no ``/clock`` message, as the first sample is only built on replay at the first received message."""
+        self.assertIsNone(self._first_clock_in_bag(bag_path), msg="A recording provides no samples to store")
+        return divmod(START_NS, 1_000_000_000)
+
+    def _publish_all_samples(self, sample_info_topic=SAMPLE_INFO_TOPIC, param_overrides=None, **launch_arguments):
+        """Run the node until it has published all samples, returning their sample infos and the output of the node."""
+        subscriptions = [
+            self.node.create_subscription(message_type, topic, lambda _: None, REPLAY_QOS)
+            for topic, message_type in self.ROUNDTRIP_TOPICS.items()
+        ]
+        sample_infos = self._collect_sample_infos(sample_info_topic)
+        log_path = self._temp_log()
+        proc = self._launch(
+            log_path=log_path, config=self._write_temp_config(), param_overrides=param_overrides, **launch_arguments
+        )
+        finished = self._spin_until(lambda: "Finished publishing all samples" in self._read(log_path), RECORD_TIMEOUT_S)
+        self.assertTrue(finished, msg=f"Node did not finish in time:\n{self._read(log_path)}")
+        # the callbacks of the messages received last may not have been called yet
+        self._spin_until(lambda: False, 1.0)
+        self._terminate_launch(proc)
+        for subscription in subscriptions:
+            self.node.destroy_subscription(subscription)
+        # a copy, as the sample infos of later runs are received as well
+        return list(sample_infos), self._read(log_path)
+
+    def test_replays_other_samples_from_the_same_rosbags(self):
+        """The samples are configured when replaying the rosbags, without generating them again."""
+        self.addCleanup(self._remove_recorded_bags)
+        generate = {"write_rosbag": "true", "overwrite_rosbag": "true"}
+        replay = {"write_rosbag": "false", "overwrite_rosbag": "false"}
+
+        # the run generating the rosbags publishes the same samples as the one replaying them
+        generated_infos, generate_output = self._publish_all_samples(**generate)
+        self.assertNotIn("replaying instead of generating", generate_output)
+        # parameters the trigger 'period' does not require are not warned about
+        self.assertNotIn("Missing parameter 'sample_", generate_output)
+        replayed_infos, replay_output = self._publish_all_samples(**replay)
+        self.assertIn("replaying instead of generating", replay_output)
+        self.assertEqual(len(generated_infos), DURATION_NS // 100_000_000 + 1)
+        self.assertEqual(replayed_infos, generated_infos)
+
+        # one sample per lidar scan, holding the latest ego data only
+        sampling = {
+            "sample_trigger": "reference_topic",
+            "sample_reference_topic": "/sensors/lidar",
+            "sample_topic_policies": "/ego_data: {mode: latest}\n/ego_dta: {mode: latest}",
+        }
+        # the sample info is published next to the sample request service, also if that is remapped
+        lidar_infos, lidar_output = self._publish_all_samples(
+            sample_info_topic="/benchmark/sample_info",
+            param_overrides=sampling,
+            request_samples="/benchmark/request_samples",
+            **replay,
+        )
+        self.assertIn("replaying instead of generating", lidar_output)
+        self.assertNotIn("were generated with other parameters", lidar_output)
+        self.assertIn("The policy of topic '/ego_dta' in 'sample_topic_policies' matches no published topic", lidar_output)
+        self.assertEqual(len(lidar_infos), DURATION_NS // 100_000_000)
+        for info in lidar_infos:
+            self.assertEqual(info.topics.count("/sensors/lidar"), 1)
+            self.assertEqual(info.topics.count("/ego_data"), 1)
+            lidar_stamp_ns = stamp_ns(info.headers[info.topics.index("/sensors/lidar")].stamp)
+            ego_stamp_ns = stamp_ns(info.headers[info.topics.index("/ego_data")].stamp)
+            self.assertEqual(stamp_ns(info.header.stamp), lidar_stamp_ns)
+            self.assertLess(lidar_stamp_ns - ego_stamp_ns, 20_000_000)
 
     def _assert_replayed(self, bag_path, first_messages):
         """The rosbags store the recorded images and point clouds compressed, which are replayed decompressed as well."""

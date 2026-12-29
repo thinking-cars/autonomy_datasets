@@ -10,6 +10,10 @@
     tum_traffic_rosbag_duration_seconds: 20.0
     tum_traffic_labels_in_base_frame: false  # 3D labels are annotated in the frame of their sensor
 
+    # dataset for the samples of the dataset, period for one every sample_period_seconds, or reference_topic for one per
+    # message of sample_reference_topic; changing it does not require generating the rosbags again
+    sample_trigger: dataset
+
     # topics to publish, as patterns of topic names; '*' matches any characters including '/', and a
     # pattern also matches the topics below the namespace it names, e.g. 'camera_*' or 'object_list/lidar_01'
     include_topics: ["*"]

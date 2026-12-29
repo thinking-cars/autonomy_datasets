@@ -1,4 +1,4 @@
-# --- FOR INTERNAL USE ONLY ---
+# --- FOR MAINTAINERS ONLY ---
 #
 # A) Create test data image
 #   docker build -f ./Dockerfile -t ghcr.io/thinking-cars/autonomy_datasets_test:latest ${DATASET_DIR}
@@ -13,8 +13,11 @@ FROM alpine:3.24
 
 # add raw dataset files excluding non-relevant files
 COPY --exclude=*/bags \
+     --exclude=*/.cache \
+     --exclude=fzi_aura/chunks \
      --exclude=fzi_aura/scenes/* \
-     --exclude=!fzi_aura/scenes/2025-06-13-07-09-37_75 \
+     --exclude=!fzi_aura/scenes/2025-06-11-10-02-25_5 \
+     --exclude=!fzi_aura/scenes/2025-06-11-12-27-55_174 \
      --exclude=nuscenes/sweeps \
      --exclude=nuscenes/can_bus/* \
      --exclude=!nuscenes/can_bus/scene-0103* \

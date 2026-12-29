@@ -8,7 +8,8 @@ std_msgs/Header header
 uint64 sample_id
 # ID of the scene the sample belongs to
 string scene_id
-# Topic of each message of the sample, in the order they were published
+# Topic of each message of the sample, in the order they were published, including the topics of
+# messages that are stored compressed and also published decompressed
 string[] topics
 # Header of each message, parallel to 'topics'; empty for messages without a header, e.g. on /tf
 std_msgs/Header[] headers

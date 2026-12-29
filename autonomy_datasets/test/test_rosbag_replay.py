@@ -94,6 +94,15 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
         """
         return stored_counts.get(topic, 0)
 
+    def _expected_listed_counts(self, stored_counts):
+        """Return the number of messages of each topic the sample infos of all replayed samples list, by default every stored one.
+
+        Args:
+            stored_counts: Number of the messages of each topic stored in the recorded rosbags.
+        """
+        # the sample infos list the topics by their resolved names, also those stored relative
+        return {"/" + topic.lstrip("/"): count for topic, count in stored_counts.items()}
+
     def _count_messages(self, topics):
         """Subscribe to topics, returning the number of messages received on each, which grows as they are received."""
         counts = dict.fromkeys(topics, 0)
@@ -365,8 +374,7 @@ class RosbagRoundtripTestBase(DatasetNodeTestBase):
             self.assertTrue(all(len(info.headers) == len(info.topics) for info in sample_infos))
             self.assertEqual(
                 collections.Counter(topic for info in sample_infos for topic in info.topics),
-                # the sample infos list the topics by their resolved names, also those stored relative
-                collections.Counter({"/" + topic.lstrip("/"): count for topic, count in stored_counts.items()}),
+                collections.Counter(self._expected_listed_counts(stored_counts)),
                 msg="Sample infos do not list every replayed message",
             )
         self._terminate_launch(replay_proc)
@@ -616,6 +624,14 @@ class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
         if topic == LIDAR_TOPIC:
             return stored_counts[f"{LIDAR_TOPIC}/cloudini"]
         return super()._expected_message_count(topic, stored_counts)
+
+    def _expected_listed_counts(self, stored_counts):
+        """Sample infos also list the messages published decompressed."""
+        return {
+            **super()._expected_listed_counts(stored_counts),
+            CAMERA_TOPIC: self._expected_message_count(CAMERA_TOPIC, stored_counts),
+            LIDAR_TOPIC: self._expected_message_count(LIDAR_TOPIC, stored_counts),
+        }
 
     def _assert_replayed(self, bag_path, first_messages):
         """The rosbags store the recorded images and point clouds compressed, which are replayed decompressed as well."""

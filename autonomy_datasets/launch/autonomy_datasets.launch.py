@@ -17,11 +17,20 @@ from launch_ros.actions import Node, SetParameter
 def generate_launch_description():
     """Generate and return the launch description for autonomy_datasets and optional RViz."""
 
+    # 'sample_info' next to the 'request_samples' service, also if the service is remapped
+    default_sample_info_topic = PythonExpression(
+        ["''.join('", LaunchConfiguration("request_samples"), "'.rpartition('/')[:2]) + 'sample_info'"]
+    )
     remappable_topics = [
         DeclareLaunchArgument(
             "request_samples",
             default_value="~/request_samples",
             description="service to request samples to be published",
+        ),
+        DeclareLaunchArgument(
+            "sample_info",
+            default_value=default_sample_info_topic,
+            description="topic listing the messages of each published sample (next to 'request_samples' by default)",
         ),
     ]
     args = [
@@ -190,7 +199,7 @@ def generate_launch_description():
                 {"loop": LaunchConfiguration("loop")},
             ],
             arguments=["--ros-args", "--log-level", LaunchConfiguration("log_level")],
-            remappings=[(la.default_value[0].text, LaunchConfiguration(la.name)) for la in remappable_topics],
+            remappings=[(f"~/{la.name}", LaunchConfiguration(la.name)) for la in remappable_topics],
             output="screen",
             condition=IfCondition(PythonExpression(["'", LaunchConfiguration("rviz"), "' != 'only'"])),
         ),

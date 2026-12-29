@@ -66,6 +66,10 @@ takes a few milliseconds, e.g. about 2 ms for a JPEG image of 1280x720 pixels an
 Cloudini point cloud of 131,072 points. With `wait_for_ack:=true`, a subscriber of either topic
 counts as a subscriber of the messages.
 
+##### Sample Info
+
+As the messages of a sample may keep differing header stamps, the node publishes an `autonomy_datasets_msgs/msg/SampleInfo` after the messages of each sample: its ID, scene ID and stamp, and the topic and header of each of its messages, including the ones published decompressed, by which subscribers assign the messages they receive to the sample. It is published on `~/sample_info`, i.e. on `/datasets/sample_info` by default.
+
 ##### Several Messages per Sample
 
 A sample may hold several messages of a topic, e.g. of an IMU recorded in a custom rosbag, which are
@@ -216,6 +220,7 @@ flowchart LR
 | Argument | Default | Description |
 | --- | --- | --- |
 | `request_samples` | `"~/request_samples"` | service to request samples to be published |
+| `sample_info` | `default_sample_info_topic` | topic listing the messages of each published sample (next to 'request_samples' by default) |
 | `dataset` | `"fzi_aura"` | dataset name |
 | `config` | `""` | path to a parameter file (inferred from 'dataset' if empty) |
 | `name` | `"datasets"` | node name |

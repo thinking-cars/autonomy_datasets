@@ -1103,7 +1103,7 @@ class AutonomyDatasets(Node):
         self.decompressed_publishers[topic] = (publisher, topic_decompression.decompress)
         self.get_logger().info(f"Publishing '{topic}' also decompressed on '{publisher.topic_name}' while it has subscribers")
 
-    def _publish(self, topic: str, message: Any, index: int):
+    def _publish(self, topic: str, message: Any, index: int) -> list[tuple[str, Any]]:
         """Publish a message of a topic of a sample, and its decompressed message, if any.
 
         A publisher queues only the latest messages its subscribers have not received yet, so that
@@ -1115,6 +1115,9 @@ class AutonomyDatasets(Node):
             topic: Topic of the message.
             message: Message to publish.
             index: Index of the message among the messages of the topic the sample holds.
+
+        Returns:
+            The published messages with the resolved names of their topics.
         """
         publishers = self._publishers_of(topic)
         for publisher in publishers:
@@ -1123,15 +1126,25 @@ class AutonomyDatasets(Node):
             if queue_full and publisher.get_subscription_count() > 0:
                 publisher.wait_for_all_acked(Duration(seconds=1.0))
         publishers[0].publish(message)
+        published = [(publishers[0].topic_name, message)]
         if topic in self.decompressed_publishers:
-            self._publish_decompressed(topic, message)
+            published += self._publish_decompressed(topic, message)
+        return published
 
-    def _publish_decompressed(self, topic: str, message: Any):
-        """Publish a message of a topic of compressed images or point clouds decompressed, if its topic has subscribers."""
+    def _publish_decompressed(self, topic: str, message: Any) -> list[tuple[str, Any]]:
+        """Publish a message of a topic of compressed images or point clouds decompressed, if its topic has subscribers.
+
+        Args:
+            topic: Topic of the compressed messages.
+            message: Compressed message.
+
+        Returns:
+            The decompressed message with the resolved name of its topic, if it is published.
+        """
         publisher, decompress = self.decompressed_publishers[topic]
         # messages are only decompressed for subscribers, as decompressing a message takes milliseconds
         if publisher.get_subscription_count() == 0:
-            return
+            return []
         try:
             decompressed = decompress(message)
         except ValueError as error:
@@ -1141,8 +1154,9 @@ class AutonomyDatasets(Node):
                     f"Messages of '{topic}' that cannot be decompressed, e.g. as their data is corrupt, are not "
                     f"published on '{publisher.topic_name}': {error}"
                 )
-            return
+            return []
         publisher.publish(decompressed)
+        return [(publisher.topic_name, decompressed)]
 
     def create_dataset_adapter(self, stored_scene_ids: set[str]) -> DatasetAdapter:
         """Create the adapter generating the samples of the dataset from its raw data.
@@ -1495,11 +1509,14 @@ class AutonomyDatasets(Node):
 
                     # publish sample data; a sample may hold several messages of a topic, which are
                     # published and written in their order
-                    for topic, publisher in self.data_publishers.items():
-                        assert publisher is not None
+                    sample_info = SampleInfo(sample_id=sample_id, scene_id=sample["scene_id"])
+                    sample_info.header.stamp = sample["/clock"].clock
+                    for topic in self.data_publishers:
                         for index, msg in enumerate(sample_messages(sample, topic)):
                             if self.publish_samples and publish_sample:
-                                self._publish(topic, msg, index)
+                                for topic_name, published_msg in self._publish(topic, msg, index):
+                                    sample_info.topics.append(topic_name)
+                                    sample_info.headers.append(getattr(published_msg, "header", Header()))
                             if write_rosbag_this_pass:
                                 assert self.rosbag_writer is not None
                                 self.rosbag_writer.write(
@@ -1511,12 +1528,6 @@ class AutonomyDatasets(Node):
                     # lists the messages of the sample after publishing them, so that subscribers can assign the
                     # messages they receive to the sample by their topic and header
                     if self.publish_samples and publish_sample:
-                        sample_info = SampleInfo(sample_id=sample_id, scene_id=sample["scene_id"])
-                        sample_info.header.stamp = sample["/clock"].clock
-                        for topic, publisher in self.data_publishers.items():
-                            for msg in sample_messages(sample, topic):
-                                sample_info.topics.append(publisher.topic_name)
-                                sample_info.headers.append(msg.header if hasattr(msg, "header") else Header())
                         self.sample_info_publisher.publish(sample_info)
 
                     if self.wait_for_ack and self.publish_samples and publish_sample:

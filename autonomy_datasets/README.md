@@ -204,11 +204,6 @@ flowchart LR
 | `wait_for_ack` | `bool` | `true` | whether to wait for subscriber acknowledgement after publishing |
 | `loop` | `bool` | `false` | restart from the beginning after publishing all samples |
 | `sample_trigger` | `string` | - | what triggers a sample: 'dataset' for the samples the dataset provides, 'period' for samples at a fixed period, or 'reference_topic' for a sample per message of a topic; if empty, 'dataset', or 'period' for 'custom_rosbags', which provides no samples |
-| `sample_period_seconds` | `float` | `0.1` | period in seconds of the samples of the trigger 'period', each of which is timestamped at the end of its period |
-| `sample_reference_topic` | `string` | - | published topic each message of which triggers a sample with the trigger 'reference_topic', e.g. 'lidar_01/point_cloud' |
-| `sample_topic_policies` | `string` | - | YAML mapping of published topics, and of 'default' for all others, to the policy selecting the messages of a sample: 'mode' ('all' since the previous sample, 'latest' or 'last_n'), 'n' of 'last_n' and optional 'max_age' in seconds; all messages since the previous sample if empty |
-| `sample_max_gap_seconds` | `float` | `10.0` | longest time in seconds without any message in which the trigger 'period' takes samples of the messages retained by 'latest' or 'last_n'; no samples are taken in longer gaps, e.g. of a paused recording |
-| `sample_time_basis` | `string` | `received` | time basis of the samples and message ages; only 'received', the times the messages are stored at, is implemented, as header time requires reordering |
 | `map_frame_id` | `string` | `map` | TF frame the Lanelet2 map is anchored to |
 | `map_contents` | `string` | `BLANK_MAP_CONTENTS` | Lanelet2 map (OSM XML) of the current scene |
 | `origin_lat` | `float` | `0.0` | WGS84 latitude of the current scene's map origin |
@@ -216,6 +211,11 @@ flowchart LR
 | `replay_scenes` | `string` | - | comma-separated IDs of the scenes of the split to replay from existing rosbags, as 'published_scene_ids' returns them, e.g. nuScenes scene tokens; a rosbag is selected by the scene ID it is named after, i.e. its name after '<dataset>_<split>_<index>_'; all rosbags of the split if empty; implies 'replay_only:=true' |
 | `waymo_lidar_object_list_filter_cam_front` | `bool` | `false` | use only objects covered by front camera |
 | `waymo_min_lidar_points_in_bbox` | `int` | `1` | minimum number of lidar points required in a bounding box |
+| `sample_period_seconds` | `float` | `0.1` | period in seconds of the samples of the trigger 'period', each of which is timestamped at the end of its period |
+| `sample_reference_topic` | `string` | - | published topic each message of which triggers a sample with the trigger 'reference_topic', e.g. 'lidar_01/point_cloud' |
+| `sample_topic_policies` | `string` | - | YAML mapping of published topics, and of 'default' for all others, to the policy selecting the messages of a sample: 'mode' ('all' since the previous sample, 'latest' or 'last_n'), 'n' of 'last_n' and optional 'max_age' in seconds; all messages since the previous sample if empty |
+| `sample_max_gap_seconds` | `float` | `10.0` | longest time in seconds without any message in which the trigger 'period' takes samples of the messages retained by 'latest' or 'last_n'; no samples are taken in longer gaps, e.g. of a paused recording |
+| `sample_time_basis` | `string` | `received` | time basis of the samples and message ages; only 'received', the times the messages are stored at, is implemented, as header time requires reordering |
 | `publish_lanelet2_map` | `bool` | `true` | whether to publish each scene's map as a Lanelet2 map via the 'map_contents' parameter |
 | `nuscenes_lanelet2_lane_width` | `float` | `3.0` | assumed lane width in meters used to synthesize lane boundaries during Lanelet2 conversion |
 | `truckscenes_auto_download` | `bool` | `true` | whether to download and extract TruckScenes when it is not available locally |

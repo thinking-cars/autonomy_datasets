@@ -38,7 +38,7 @@ from custom_rosbag_recordings import (
     TOPICS,
     write_recording,
 )
-from dataset_test_base import SAMPLE_INFO_TOPIC, DatasetNodeTestBase
+from dataset_test_base import DatasetNodeTestBase, SAMPLE_INFO_TOPIC
 from mcap.reader import make_reader
 from perception_msgs.msg import EgoData, ObjectList
 from point_cloud_interfaces.msg import CompressedPointCloud2
@@ -678,6 +678,8 @@ class TestCustomRosbagsRosbagRoundtrip(RosbagRoundtripTestBase):
         # the run generating the rosbags publishes the same samples as the one replaying them
         generated_infos, generate_output = self._publish_all_samples(**generate)
         self.assertNotIn("replaying instead of generating", generate_output)
+        # parameters the trigger 'period' does not require are not warned about
+        self.assertNotIn("Missing parameter 'sample_", generate_output)
         replayed_infos, replay_output = self._publish_all_samples(**replay)
         self.assertIn("replaying instead of generating", replay_output)
         self.assertEqual(len(generated_infos), DURATION_NS // 100_000_000 + 1)

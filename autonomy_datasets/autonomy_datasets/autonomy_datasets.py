@@ -50,7 +50,7 @@ from .datasets.rosbag.rosbag import (
     write_rosbag_map,
 )
 from .datasets.rosbag.s3 import join_s3_uri, S3Storage, split_s3_uri
-from .datasets.rosbag.sampling import build_samples, Sampling, TRIGGER_DATASET, TRIGGER_PERIOD
+from .datasets.rosbag.sampling import build_samples, Sampling, TRIGGER_DATASET, TRIGGER_PERIOD, TRIGGER_REFERENCE_TOPIC
 from .datasets.topic_filter import TopicFilter
 from .datasets.truckscenes.truckscenes import TruckScenesAdapter
 from .datasets.tum_traffic.tum_traffic import TumTrafficAdapter
@@ -709,8 +709,24 @@ class AutonomyDatasets(Node):
 
         return param
 
+    def is_parameter_set(self, name: str) -> bool:
+        """Returns whether a value is set for a parameter that is not declared yet, e.g. by a parameter file.
+
+        Args:
+            name (str): name
+
+        Returns:
+            bool: whether a value is set
+        """
+        parameter = self.declare_parameter(name, None, ParameterDescriptor(dynamic_typing=True))
+        self.undeclare_parameter(name)
+        return parameter.type_ != rclpy.Parameter.Type.NOT_SET
+
     def declare_and_load_sampling(self) -> Sampling:
         """Declares and loads the parameters of the samples that are built from the messages of the dataset.
+
+        Parameters the selected trigger does not use, and optional ones that are not set, are not declared, as
+        loading them would warn about them missing. The defaults of :class:`Sampling` apply to them.
 
         Returns:
             Sampling: configuration of the samples
@@ -726,71 +742,71 @@ class AutonomyDatasets(Node):
             read_only=True,
             additional_constraints="dataset, period, reference_topic",
         )
-        period_seconds = self.declare_and_load_parameter(
-            name="sample_period_seconds",
-            param_type=rclpy.Parameter.Type.DOUBLE,
-            description="period in seconds of the samples of the trigger 'period', each of which is timestamped at the "
-            "end of its period",
-            default=0.1,
-            add_to_auto_reconfigurable_params=False,
-            read_only=True,
-            from_value=0.001,
-            to_value=60.0,
-        )
-        reference_topic = self.declare_and_load_parameter(
-            name="sample_reference_topic",
-            param_type=rclpy.Parameter.Type.STRING,
-            description="published topic each message of which triggers a sample with the trigger 'reference_topic', e.g. "
-            "'lidar_01/point_cloud'",
-            default="",
-            add_to_auto_reconfigurable_params=False,
-            read_only=True,
-        )
-        topic_policies = self.declare_and_load_parameter(
-            name="sample_topic_policies",
-            param_type=rclpy.Parameter.Type.STRING,
-            description="YAML mapping of published topics, and of 'default' for all others, to the policy selecting the "
-            "messages of a sample: 'mode' ('all' since the previous sample, 'latest' or 'last_n'), 'n' of 'last_n' and "
-            "optional 'max_age' in seconds; all messages since the previous sample if empty",
-            default="",
-            add_to_auto_reconfigurable_params=False,
-            read_only=True,
-        )
-        max_gap_seconds = self.declare_and_load_parameter(
-            name="sample_max_gap_seconds",
-            param_type=rclpy.Parameter.Type.DOUBLE,
-            description="longest time in seconds without any message in which the trigger 'period' takes samples of the "
-            "messages retained by 'latest' or 'last_n'; no samples are taken in longer gaps, e.g. of a paused recording",
-            default=10.0,
-            add_to_auto_reconfigurable_params=False,
-            read_only=True,
-            from_value=0.0,
-            to_value=3600.0,
-        )
-        time_basis = self.declare_and_load_parameter(
-            name="sample_time_basis",
-            param_type=rclpy.Parameter.Type.STRING,
-            description="time basis of the samples and message ages; only 'received', the times the messages are stored "
-            "at, is implemented, as header time requires reordering",
-            default="received",
-            add_to_auto_reconfigurable_params=False,
-            read_only=True,
-        )
         provides_samples = DATASET_ADAPTERS[self.dataset].PROVIDES_SAMPLES
         if trigger == TRIGGER_DATASET and not provides_samples:
             self.get_logger().fatal(
                 f"sample_trigger:={TRIGGER_DATASET} is not supported for dataset '{self.dataset}', which provides no samples"
             )
             raise SystemExit(1)
-        try:
-            return Sampling(
-                trigger=trigger or (TRIGGER_DATASET if provides_samples else TRIGGER_PERIOD),
-                period_seconds=period_seconds,
-                reference_topic=reference_topic,
-                topic_policies=topic_policies,
-                max_gap_seconds=max_gap_seconds,
-                time_basis=time_basis,
+        trigger = trigger or (TRIGGER_DATASET if provides_samples else TRIGGER_PERIOD)
+        configuration: dict[str, Any] = {"trigger": trigger}
+        if trigger == TRIGGER_PERIOD:
+            configuration["period_seconds"] = self.declare_and_load_parameter(
+                name="sample_period_seconds",
+                param_type=rclpy.Parameter.Type.DOUBLE,
+                description="period in seconds of the samples of the trigger 'period', each of which is timestamped at the "
+                "end of its period",
+                default=0.1,
+                add_to_auto_reconfigurable_params=False,
+                read_only=True,
+                from_value=0.001,
+                to_value=60.0,
             )
+        if trigger == TRIGGER_REFERENCE_TOPIC:
+            configuration["reference_topic"] = self.declare_and_load_parameter(
+                name="sample_reference_topic",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="published topic each message of which triggers a sample with the trigger 'reference_topic', e.g. "
+                "'lidar_01/point_cloud'",
+                default="",
+                add_to_auto_reconfigurable_params=False,
+                read_only=True,
+            )
+        if self.is_parameter_set("sample_topic_policies"):
+            configuration["topic_policies"] = self.declare_and_load_parameter(
+                name="sample_topic_policies",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="YAML mapping of published topics, and of 'default' for all others, to the policy selecting the "
+                "messages of a sample: 'mode' ('all' since the previous sample, 'latest' or 'last_n'), 'n' of 'last_n' and "
+                "optional 'max_age' in seconds; all messages since the previous sample if empty",
+                default="",
+                add_to_auto_reconfigurable_params=False,
+                read_only=True,
+            )
+        if trigger == TRIGGER_PERIOD and self.is_parameter_set("sample_max_gap_seconds"):
+            configuration["max_gap_seconds"] = self.declare_and_load_parameter(
+                name="sample_max_gap_seconds",
+                param_type=rclpy.Parameter.Type.DOUBLE,
+                description="longest time in seconds without any message in which the trigger 'period' takes samples of the "
+                "messages retained by 'latest' or 'last_n'; no samples are taken in longer gaps, e.g. of a paused recording",
+                default=10.0,
+                add_to_auto_reconfigurable_params=False,
+                read_only=True,
+                from_value=0.0,
+                to_value=3600.0,
+            )
+        if self.is_parameter_set("sample_time_basis"):
+            configuration["time_basis"] = self.declare_and_load_parameter(
+                name="sample_time_basis",
+                param_type=rclpy.Parameter.Type.STRING,
+                description="time basis of the samples and message ages; only 'received', the times the messages are stored "
+                "at, is implemented, as header time requires reordering",
+                default="received",
+                add_to_auto_reconfigurable_params=False,
+                read_only=True,
+            )
+        try:
+            return Sampling(**configuration)
         except ValueError as error:
             self.get_logger().fatal(f"Invalid sampling parameters: {error}")
             raise SystemExit(1)

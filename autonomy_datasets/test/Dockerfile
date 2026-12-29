@@ -1,4 +1,4 @@
-# --- FOR INTERNAL USE ONLY ---
+# --- FOR MAINTAINERS ONLY ---
 #
 # A) Create test data image
 #   docker build -f ./Dockerfile -t ghcr.io/thinking-cars/autonomy_datasets_test:latest ${DATASET_DIR}
